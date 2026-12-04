@@ -1,0 +1,4 @@
+# Place the upstream 397 MB Q4 GGUF next to this file. See the README.
+FROM ./has_4.0_0.6B_q4.gguf
+# A 4096-token context keeps memory near 915 MB on an Apple silicon reference setup.
+PARAMETER num_ctx 4096

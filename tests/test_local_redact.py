@@ -1,0 +1,653 @@
+"""All fixtures are invented and every CLI invocation gets a temporary vault."""
+
+from contextlib import contextmanager
+from datetime import datetime
+import fcntl
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import importlib.util
+import json
+import os
+from pathlib import Path
+import pty
+import re
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch
+from xml.etree import ElementTree as ET
+import zipfile
+
+
+SCRIPT = Path(__file__).resolve().parents[1] / "local_redact.py"
+SPEC = importlib.util.spec_from_file_location("local_redact", SCRIPT)
+CLI = importlib.util.module_from_spec(SPEC)
+sys.modules[SPEC.name] = CLI
+SPEC.loader.exec_module(CLI)
+
+# The invented address block 999998 prevents the generated IDs from being real.
+WEIGHTS = (7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2)
+
+
+def make_id(base):
+    return base + "10X98765432"[sum(int(a) * b for a, b in zip(base, WEIGHTS)) % 11]
+
+
+ID18 = make_id("99999820000229017")
+ID15 = "999998960229017"
+PHONE = "199-0000-2468"
+NAME = "岑砚舟"
+OTHER = "祁序川"
+MODEL = CLI.DEFAULT_MODEL
+LEGACY_MODEL = "qwen3.5:9b"
+W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+MC = "http://schemas.openxmlformats.org/markup-compatibility/2006"
+R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+REL = "http://schemas.openxmlformats.org/package/2006/relationships"
+CONTENT = "http://schemas.openxmlformats.org/package/2006/content-types"
+META = "application/vnd.openxmlformats-officedocument.wordprocessingml"
+MARKUP = f'xmlns:w="{W}" xmlns:mc="{MC}" xmlns:w14="urn:synthetic-test" mc:Ignorable="w14"'
+
+
+@contextmanager
+def mock_ollama(callback, status_callback=None):
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def respond(self, result):
+            code, headers, result = result if isinstance(result, tuple) else (200, {}, result)
+            body = result if isinstance(result, bytes) else json.dumps(result).encode()
+            self.send_response(code)
+            for key, value in headers.items():
+                self.send_header(key, value)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):
+            self.respond(callback(self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
+
+        def do_GET(self):
+            result = status_callback(self.path) if status_callback else {"models": [{"name": MODEL}]}
+            self.respond(result)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        with threading_condition(server):
+            yield f"http://127.0.0.1:{server.server_port}"
+
+
+@contextmanager
+def threading_condition(server):
+    thread = threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        server.shutdown()
+        thread.join()
+
+
+def names_response(*names):
+    return {"message": {"content": json.dumps({"人名": names}, ensure_ascii=False)}}
+
+
+def build_docx(path):
+    parts = {
+        "[Content_Types].xml": f'<Types xmlns="{CONTENT}">'
+            '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+            '<Default Extension="xml" ContentType="application/xml"/>'
+            f'<Override PartName="/word/document.xml" ContentType="{META}.document.main+xml"/>'
+            f'<Override PartName="/word/header1.xml" ContentType="{META}.header+xml"/>'
+            f'<Override PartName="/word/footer1.xml" ContentType="{META}.footer+xml"/>'
+            '</Types>',
+        "_rels/.rels": f'<Relationships xmlns="{REL}">'
+            f'<Relationship Id="rId1" Type="{R}/officeDocument" Target="word/document.xml"/></Relationships>',
+        "word/_rels/document.xml.rels": f'<Relationships xmlns="{REL}">'
+            f'<Relationship Id="rId1" Type="{R}/header" Target="header1.xml"/>'
+            f'<Relationship Id="rId2" Type="{R}/footer" Target="footer1.xml"/></Relationships>',
+        "word/document.xml": f'<w:document {MARKUP} xmlns:r="{R}"><w:body>'
+            '<w:p><w:pPr><w:pStyle w:val="Title"/></w:pPr>'
+            '<w:r><w:rPr><w:b/></w:rPr><w:t>记录：岑</w:t></w:r>'
+            '<w:r><w:rPr><w:i/></w:rPr><w:t>砚舟到场。</w:t></w:r></w:p>'
+            '<w:p><w:r><w:t>核验</w:t><w:br/><w:t>路径 A\\n</w:t></w:r></w:p>'
+            '<w:p/>'
+            '<w:tbl><w:tblPr/><w:tr><w:tc><w:p>'
+            f'<w:r><w:t>证件{ID18[:10]}</w:t></w:r><w:r><w:t>{ID18[10:]}</w:t></w:r>'
+            '</w:p><w:p><w:r><w:t>备注</w:t></w:r></w:p></w:tc></w:tr></w:tbl>'
+            '<w:sectPr><w:headerReference w:type="default" r:id="rId1"/>'
+            '<w:footerReference w:type="default" r:id="rId2"/></w:sectPr>'
+            '</w:body></w:document>',
+        "word/header1.xml": f'<w:hdr {MARKUP}><w:p><w:r><w:t>页眉：祁</w:t></w:r>'
+            '<w:r><w:t>序川</w:t></w:r></w:p></w:hdr>',
+        "word/footer1.xml": f'<w:ftr {MARKUP}><w:p><w:r><w:t>电话199</w:t></w:r>'
+            '<w:r><w:noBreakHyphen/><w:t>0000</w:t><w:noBreakHyphen/></w:r>'
+            '<w:r><w:t>2468</w:t></w:r></w:p></w:ftr>',
+    }
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as package:
+        for member, text in parts.items():
+            package.writestr(member, text)
+
+
+def paragraphs(path):
+    return {p.anchor: p.text() for p in CLI.WordDocument(path).paragraphs}
+
+
+def audit_entries(test, vault, *private_values):
+    path = vault / "audit.jsonl"
+    test.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+    raw = path.read_text(encoding="utf-8")
+    test.assertTrue(raw.endswith("\n"))
+    entries = []
+    for line in raw.splitlines():
+        entry = json.loads(line)
+        decoded = json.dumps(entry, ensure_ascii=False)
+        for value in (NAME, OTHER, ID18, ID15, PHONE, str(vault), *private_values):
+            test.assertNotIn(value, decoded)
+        test.assertEqual(line, json.dumps(entry, separators=(",", ":")))
+        test.assertEqual(set(entry), {"ts", "channel", "action", "case", "format", "counts",
+                                      "unmatched", "duration_ms", "status", "error_code"})
+        timestamp = datetime.fromisoformat(entry["ts"])
+        test.assertIsNotNone(timestamp.utcoffset())
+        test.assertEqual(timestamp.microsecond, 0)
+        test.assertIs(type(entry["duration_ms"]), int)
+        test.assertGreaterEqual(entry.pop("duration_ms"), 0)
+        entry.pop("ts")
+        entries.append(entry)
+    return entries
+
+
+class CLITests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="local-redact-test-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.vault = self.root / "vault"
+        self.env = {**os.environ, "VEIL_HOME": str(self.vault)}
+        self.env.pop("OLLAMA_HOST", None)
+        self.addCleanup(self.check_isolation)
+
+    def check_isolation(self):
+        self.assertFalse(list(self.root.rglob(".local-redact-*")))
+
+    def fixture(self, path, value):
+        file = self.root / path
+        file.write_bytes(value if isinstance(value, bytes) else value.encode())
+        return file
+
+    def execute(self, *args, expected=0, secrets=(NAME, OTHER, ID18, ID15, PHONE), **env):
+        result = subprocess.run([sys.executable, "-B", str(SCRIPT), *map(str, args)],
+                                env={**self.env, **env}, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                encoding="utf-8", timeout=15)
+        self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+        for secret in secrets:
+            self.assertNotIn(secret, result.stdout + result.stderr)
+        return result.stdout, result.stderr
+
+    def launch(self, *args):
+        process = subprocess.Popen([sys.executable, "-B", str(SCRIPT), *map(str, args)],
+                                   env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                   encoding="utf-8")
+        self.addCleanup(process.wait, timeout=15)
+        return process
+
+    def assert_no_session(self):
+        self.assertEqual(list((self.vault / "sessions").glob("*.json")), [])
+
+    def test_cli_audit_records_each_operation_and_residual_count(self):
+        source = self.fixture("private-document.TXT", f"联系人：{NAME}，{PHONE}，{ID18}")
+        safe = self.root / "private-redacted.txt"
+        self.execute("redact", source, "--regex-only", "-o", safe)
+        session, = (self.vault / "sessions").glob("*.json")
+        safe.write_text(safe.read_text() + "\n<<NAME_99>>", encoding="utf-8")
+        self.execute("restore", safe, "--session", session.stem, expected=1)
+        self.execute("restore", safe, "--session", session.stem, "--allow-unmatched")
+        source_table = self.fixture("private-table.csv", f"姓名,电话,身份证号\n{NAME},{PHONE},{ID18}\n{OTHER},,\n")
+        self.execute("table", source_table, "--case", "case-01", "--regex-only", "--sample-rows", "1")
+        self.execute("table", source_table, "--case", PHONE, "--regex-only", "--sample-rows", "0")
+
+        entries = audit_entries(self, self.vault, source.name, safe.name, source_table.name, session.stem)
+        alias = entries[-1]["case"]
+        self.assertRegex(alias, r"^case-[0-9a-f]{24}$")
+        base = {"channel": "cli", "case": "session", "format": ".txt", "unmatched": 0,
+                "counts": {"NAME": 1, "ID": 1, "PHONE": 1}, "status": "ok", "error_code": ""}
+        self.assertEqual(entries, [
+            {**base, "action": "redact"},
+            {**base, "action": "restore", "unmatched": 1, "status": "blocked", "error_code": "UNMATCHED",
+             "counts": {"NAME": 0, "ID": 0, "PHONE": 0}},
+            {**base, "action": "restore", "unmatched": 1},
+            {**base, "action": "table", "case": "case-01", "format": ".csv",
+             "counts": {"NAME": 2, "ID": 1, "PHONE": 1}},
+            {**base, "action": "table", "case": alias, "format": ".csv",
+             "counts": {"NAME": 2, "ID": 0, "PHONE": 0}},
+        ])
+
+    def test_audit_rotates_to_the_latest_2000_lines(self):
+        self.vault.mkdir()
+        log = self.vault / "audit.jsonl"
+        with log.open("w", encoding="utf-8") as stream:
+            for index in range(2200):
+                stream.write(json.dumps({"index": index, "padding": "x" * 980}) + "\n")
+        self.assertGreater(log.stat().st_size, 2 * 1024 * 1024)
+        self.execute("redact", self.fixture("private.txt", "虚构记录。"), "--regex-only")
+        records = [json.loads(line) for line in log.read_text().splitlines()]
+        self.assertEqual(len(records), 2000)
+        self.assertEqual([record["index"] for record in records[:-1]], list(range(201, 2200)))
+        self.assertEqual(records[-1]["action"], "redact")
+        self.assertEqual(stat.S_IMODE(log.stat().st_mode), 0o600)
+
+    def test_audit_io_failure_never_interrupts_redaction(self):
+        self.vault.mkdir()
+        log = self.vault / "audit.jsonl"
+        source = self.fixture("sample.txt", f"姓名：{NAME}")
+        original = (source.read_bytes(), source.stat().st_mode)
+        for link in (lambda: log.symlink_to(source), lambda: os.link(source, log)):
+            with self.subTest(link=link):
+                link()
+                self.execute("redact", source, "--regex-only")
+                self.assertEqual((source.read_bytes(), source.stat().st_mode), original)
+                log.unlink()
+
+    def test_valid_and_invalid_identity_numbers_and_phone_boundaries(self):
+        wrong_checksum = ID18[:-1] + ("0" if ID18[-1] != "0" else "1")
+        wrong_birthday = make_id("99999820010229017")
+        invalid_15 = "999998970229017"
+        id_lower_x = next(make_id(f"99999820000229{i:03d}").lower()
+                          for i in range(1, 100) if make_id(f"99999820000229{i:03d}").endswith("X"))
+        preserved = [wrong_checksum, wrong_birthday, invalid_15, f"A{ID18}", f"{ID18}Z", f"Ａ{ID18}",
+                     f"0{ID15}", "99019900002468077", "199000024689", "12800002468", "202611291234567890"]
+        value = f"证件{ID18}、{ID15}、{id_lower_x}。电话{PHONE}、199 0000 2468、19900002468。\r\n"
+        source = self.fixture("source.txt", b"\xef\xbb\xbf" + (value + " ".join(preserved)).encode())
+        original = source.read_bytes()
+        self.execute("redact", source, "--case", "numbers", "--regex-only")
+        safe = self.root / "source.safe.txt"
+        result = safe.read_text(encoding="utf-8-sig")
+        self.assertIn("证件<<ID_01>>、<<ID_02>>、<<ID_03>>。电话<<PHONE_01>>、<<PHONE_02>>、<<PHONE_03>>。", result)
+        for literal in preserved:
+            self.assertIn(literal, result)
+        self.assertTrue(safe.read_bytes().startswith(b"\xef\xbb\xbf"))
+        self.execute("restore", safe, "--case", "numbers")
+        self.assertEqual((self.root / "source.restored.txt").read_bytes(), original)
+        self.assertEqual(source.read_bytes(), original)
+
+    def test_fullwidth_ids_and_phone_restore_exact_characters(self):
+        fullwidth = str.maketrans("0123456789Xx", "０１２３４５６７８９Ｘｘ")
+        id_with_x = next(make_id(f"99999820000229{i:03d}") for i in range(1, 100)
+                         if make_id(f"99999820000229{i:03d}").endswith("X"))
+        ids = [item.translate(fullwidth) for item in (ID18, ID15, id_with_x, id_with_x.lower())]
+        phones = ["１９９　００００-２４６８", "1９９0000２４６８"]
+        unchanged = f"Ａ{ids[0]} {ids[0]}ｚ ０{ids[1]} ０１９９００００２４６８ １９９００００２４６８0"
+        value = "证件" + "、".join(ids) + "，电话" + "、".join(phones) + "。" + unchanged
+        source = self.fixture("width.txt", value)
+        self.execute("redact", source, "--case", "width", "--regex-only", secrets=tuple(ids + phones))
+        safe = self.root / "width.safe.txt"
+        self.assertEqual(safe.read_text(), "证件<<ID_01>>、<<ID_02>>、<<ID_03>>、<<ID_04>>，"
+                         f"电话<<PHONE_01>>、<<PHONE_02>>。{unchanged}")
+        self.execute("restore", safe, "--case", "width", secrets=tuple(ids + phones))
+        self.assertEqual((self.root / "width.restored.txt").read_bytes(), value.encode())
+
+    def test_longest_first_allow_deny_thinking_and_chunks(self):
+        calls = []
+
+        def callback(path, data):
+            calls.append((path, data))
+            return {"message": {"content": '<think>内部临时文字</think>\n```json\n'
+                    '{"names":["李明","李明亮","证人","赵某","张某某","乌鲁·砚舟","未在段中","祁序川"]}\n```'}}
+
+        source = self.fixture("source.md", "证人李明亮与李明，赵某与张某某，乌鲁·砚舟与祁序川。\n"
+                              + ("合成段落。" * 1850) + "\n  岑砚舟。\n")
+        deny = self.fixture("deny.txt", f"# 手工词表\n{NAME}\n{OTHER}\n")
+        allow = self.fixture("allow.txt", f"{OTHER}\n")
+        with mock_ollama(callback) as url:
+            report, _ = self.execute("redact", source, "--deny", deny, "--allow", allow, "--model", LEGACY_MODEL,
+                                     OLLAMA_HOST=url)
+        self.assertIn("NAME=4", report)
+        self.assertIn("NAME_range=<<NAME_01>>..<<NAME_04>>", report)
+        safe = (self.root / "source.safe.md").read_text()
+        self.assertTrue(safe.startswith("证人<<NAME_01>>与<<NAME_02>>，赵某与张某某，<<NAME_03>>与祁序川。"))
+        self.assertNotIn(NAME, safe)
+        self.assertGreaterEqual(len(calls), 4)
+        for target, data in calls:
+            self.assertEqual(target, "/api/chat")
+            self.assertEqual(data["model"], LEGACY_MODEL)
+            self.assertFalse(data["stream"])
+            self.assertFalse(data["think"])
+            self.assertEqual(data["format"], "json")
+            self.assertEqual(data["options"], {"temperature": 0, "num_ctx": 32768})
+            self.assertLessEqual(len(data["messages"][1]["content"]), 4000)
+
+    def test_oversized_paragraph_keeps_names_at_hard_boundary(self):
+        value = "。" * 3999 + NAME + "。" * 100
+        chunks = list(CLI.text_chunks(value))
+        self.assertTrue(all(len(chunk) <= 4000 for chunk in chunks))
+        self.assertTrue(any(NAME in chunk for chunk in chunks))
+        value = "甲" * 2400 + "\n\n" + "乙" * 2100
+        self.assertEqual(list(CLI.text_chunks(value)), ["甲" * 2400 + "\n\n", "乙" * 2100])
+
+    def test_cold_and_warm_timeouts_with_one_retry(self):
+        args = CLI.parser().parse_args(["redact", "in.txt", "--ollama-url", CLI.DEFAULT_HOST,
+                                        "--model", LEGACY_MODEL])
+        with patch.object(CLI.Ollama, "names", side_effect=[CLI.OllamaResponseError, {NAME}, set()]) as request:
+            with patch.dict(os.environ, {"VEIL_HOME": str(self.vault)}):
+                names = CLI.model_names(CLI.Vault(), args, "x" * 4100)
+        self.assertEqual(names, {NAME})
+        self.assertEqual([call.args[1] for call in request.call_args_list], [120, 60, 60])
+
+    def test_no_model_or_malformed_json_means_no_safe_file(self):
+        source = self.fixture("source.md", f"{NAME} {PHONE}")
+        with socket.socket() as reserved:
+            reserved.bind(("127.0.0.1", 0))
+            url = f"http://127.0.0.1:{reserved.getsockname()[1]}"
+            _, error = self.execute("redact", source, "--ollama-url", url, expected=1)
+            self.assertIn("OLLAMA_UNAVAILABLE", error)
+            self.assertIn("ollama serve", error)
+            self.assertIn("确认所选模型已安装", error)
+            self.assertFalse((self.root / "source.safe.md").exists())
+            self.assert_no_session()
+            self.execute("redact", source, "--regex-only", "--ollama-url", url)
+        self.assertIn(NAME, (self.root / "source.safe.md").read_text())
+
+        bad = self.fixture("bad.md", f"{NAME} {PHONE}")
+        calls = []
+
+        def invalid(path, data):
+            calls.append(path)
+            return {"message": {"content": f"Malformed {NAME} {PHONE}"}}
+
+        with mock_ollama(invalid) as url:
+            _, err = self.execute("redact", bad, "--ollama-url", url, expected=1)
+        self.assertEqual(len(calls), 2)
+        self.assertIn("OLLAMA_JSON", err)
+        self.assertFalse((self.root / "bad.safe.md").exists())
+
+        with mock_ollama(lambda *_: (404, {}, {"error": NAME})) as url:
+            _, err = self.execute("redact", bad, "--ollama-url", url, expected=1)
+        self.assertIn("OLLAMA_UNAVAILABLE", err)
+        self.assertFalse((self.root / "bad.safe.md").exists())
+
+    def test_ollama_loopback_only_and_no_redirect_or_proxy(self):
+        source = self.fixture("source.txt", NAME)
+        calls = []
+        with mock_ollama(lambda path, data: calls.append(path) or names_response(NAME)) as target:
+            with mock_ollama(lambda *_: (307, {"Location": target + "/unexpected"}, {})) as url:
+                self.execute("redact", source, "--ollama-url", url, expected=1)
+            self.assertEqual(calls, [])
+            self.execute("redact", source, "--ollama-url", "http://outside.invalid:11434", expected=1)
+            self.execute("redact", source, "--ollama-url", target, http_proxy="http://outside.invalid:1",
+                         HTTP_PROXY="http://outside.invalid:1", no_proxy="", NO_PROXY="")
+            self.assertEqual(calls, ["/api/chat"])
+
+    def test_case_map_permissions_reuse_and_managers(self):
+        first = self.fixture("first.txt", f"{NAME} {PHONE} {ID18}")
+        second = self.fixture("second.txt", f"{ID18} {OTHER} {PHONE} {NAME}")
+        deny = self.fixture("initial-deny.txt", NAME)
+        self.execute("redact", first, "--case", "synthetic", "--regex-only", "--deny", deny)
+        location = self.vault / "cases" / "synthetic"
+        (location / "deny.txt").write_text(f"{NAME}\n{OTHER}\n", encoding="utf-8")
+        (location / "allow.txt").write_text(OTHER, encoding="utf-8")
+        self.execute("redact", second, "--case", "synthetic", "--regex-only")
+        self.assertEqual((self.root / "first.safe.txt").read_text(), "<<NAME_01>> <<PHONE_01>> <<ID_01>>")
+        self.assertEqual((self.root / "second.safe.txt").read_text(), f"<<ID_01>> {OTHER} <<PHONE_01>> <<NAME_01>>")
+        for directory in (self.vault, self.vault / "sessions", self.vault / "cases", location):
+            self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o700)
+        map_path = location / "map.json"
+        self.assertEqual(stat.S_IMODE(map_path.stat().st_mode), 0o600)
+        self.execute("restore", self.root / "second.safe.txt", "--case", "synthetic")
+        self.assertEqual((self.root / "second.restored.txt").read_bytes(), second.read_bytes())
+        seen = []
+        with mock_ollama(lambda *_: names_response(),
+                         lambda path: seen.append(path) or {"models": [{"name": MODEL + ":latest"}]}) as url:
+            out, _ = self.execute("status", "--ollama-url", url)
+        self.assertEqual(seen, ["/api/tags", "/api/ps"])
+        self.assertIn("ollama=online installed=yes loaded=yes lock=free cases=1 sessions=0", out)
+        self.execute("inspect", "--case", "synthetic", expected=1)
+        master, slave = pty.openpty()
+        try:
+            with subprocess.Popen([sys.executable, "-B", str(SCRIPT), "inspect", "--case", "synthetic"],
+                                  env=self.env, stdin=slave, stdout=slave, stderr=slave) as human:
+                self.assertEqual(human.wait(timeout=10), 0)
+            output = os.read(master, 4096).decode()
+            self.assertTrue(output.startswith("仅限人工终端核对，禁止云端 Agent 调用"))
+            self.assertIn(NAME, output)
+        finally:
+            os.close(master)
+            os.close(slave)
+        out, _ = self.execute("purge", "--case", "synthetic")
+        self.assertIn("removed=1", out)
+        self.assertFalse(map_path.exists())
+        self.assertTrue((location / "deny.txt").exists())
+
+    def test_case_ids_cannot_escape_and_do_not_collide(self):
+        source = self.fixture("source.txt", PHONE)
+        for label in ("../synthetic", "_synthetic", NAME):
+            self.execute("redact", source, "--case", label, "--regex-only")
+        self.assertEqual(len(list((self.vault / "cases").glob("case-*/map.json"))), 3)
+        self.assertFalse((self.vault / "synthetic").exists())
+
+    def test_session_lifetime_and_purge(self):
+        source = self.fixture("case.md", f"联系{PHONE}")
+        summary, _ = self.execute("redact", source, "--regex-only")
+        session = re.search(r"session=([0-9a-f]{32})", summary)[1]
+        path = self.vault / "sessions" / f"{session}.json"
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        safe = self.root / "case.safe.md"
+        self.execute("restore", safe, "--session", session, "--keep-session")
+        self.assertTrue(path.exists())
+        self.execute("restore", safe, "--session", session)
+        self.assert_no_session()
+        self.assertEqual((self.root / "case.restored.2.md").read_bytes(), source.read_bytes())
+        summary, _ = self.execute("redact", source, "--regex-only")
+        session = re.search(r"session=([0-9a-f]{32})", summary)[1]
+        self.execute("purge", "--session", session)
+        self.assert_no_session()
+        self.execute("redact", source, "--regex-only")
+        self.execute("redact", source, "--regex-only")
+        out, _ = self.execute("purge", "--all-sessions")
+        self.assertIn("removed=2", out)
+
+    def test_plaintext_never_in_operational_paths_or_errors(self):
+        source = self.fixture(f"{NAME}-{ID18}.txt", f"{NAME} {PHONE} {ID18}")
+        deny = self.fixture("deny.txt", NAME)
+        safe_path = self.root / f"{NAME}-{PHONE}.safe.txt"
+        report, _ = self.execute("redact", source, "--regex-only", "--deny", deny, "-o", safe_path)
+        self.assertIn("[hidden]", report)
+        case = re.search(r"session=([0-9a-f]{32})", report)[1]
+        self.execute("restore", safe_path, "--session", case, "-o", self.root / f"{NAME}-return.txt")
+        self.execute("redact", source, "--regex-only", f"--unknown-{NAME}-{PHONE}", expected=1)
+        self.execute("redact", self.root / f"{NAME}-{PHONE}.md", "--regex-only", expected=1)
+        self.execute("redact", self.fixture("bad.txt", NAME.encode() + b"\xff"), "--regex-only", expected=1)
+        with mock_ollama(lambda *_: names_response(), lambda _: (500, {}, {"error": f"{NAME} {PHONE} {ID18}"})) as url:
+            out, _ = self.execute("status", "--ollama-url", url)
+            self.assertIn("ollama=offline", out)
+
+    def test_never_overwrites_input_or_existing_output(self):
+        source = self.fixture("source.txt", PHONE)
+        other = self.fixture("other.txt", "existing content")
+        self.execute("redact", source, "--regex-only", "-o", source, expected=1)
+        self.execute("redact", source, "--regex-only", "-o", other, expected=1)
+        self.assertEqual(other.read_text(), "existing content")
+        self.assertEqual(source.read_text(), PHONE)
+        self.assert_no_session()
+
+    def test_residual_or_tampered_placeholders_stop_restore(self):
+        source = self.fixture("source.txt", PHONE)
+        report, _ = self.execute("redact", source, "--regex-only")
+        session = re.search(r"session=([0-9a-f]{32})", report)[1]
+        safe = self.root / "source.safe.txt"
+        for invalid in ("<<NAME_99>>", "<<PHONE_01>", "<PHONE_98>>", "NAME_97", "&LT;&LT;ALIEN_01&gt;&gt;",
+                        "<<XXXX_01>>", "<<PHONE_\n01>>"):
+            with self.subTest(invalid=invalid):
+                safe.write_text("<<PHONE_01>> " + invalid, encoding="utf-8")
+                _, err = self.execute("restore", safe, "--session", session, expected=1)
+                self.assertIn("UNMATCHED", err)
+                self.assertFalse((self.root / "source.restored.txt").exists())
+                self.assertTrue((self.vault / "sessions" / (session + ".json")).exists())
+        self.execute("restore", safe, "--session", session, "--allow-unmatched")
+        self.assertEqual((self.root / "source.restored.txt").read_text(), f"{PHONE} <<PHONE_\n01>>")
+        self.assert_no_session()
+
+    def test_parallel_model_requests_and_status_lock(self):
+        first, second = self.fixture("first.txt", NAME), self.fixture("second.txt", OTHER)
+        first_entered, second_entered, release = threading.Event(), threading.Event(), threading.Event()
+
+        def callback(path, data):
+            if data["messages"][0]["content"] == CLI.HAS_PROMPT.format(NAME):
+                first_entered.set()
+                if not release.wait(8):
+                    return (500, {}, {})
+                return names_response(NAME)
+            second_entered.set()
+            return names_response(OTHER)
+
+        with mock_ollama(callback) as url:
+            first_process = self.launch("redact", first, "--case", "parallel", "--ollama-url", url)
+            self.assertTrue(first_entered.wait(5))
+            second_process = self.launch("redact", second, "--case", "parallel", "--ollama-url", url)
+            try:
+                self.assertIn("lock=busy", self.execute("status", "--ollama-url", url)[0])
+                self.assertFalse(second_entered.wait(0.35))
+                with (self.vault / "ollama.lock").open("rb") as lock:
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                release.set()
+            for child in (first_process, second_process):
+                out, err = child.communicate(timeout=10)
+                self.assertEqual(child.returncode, 0, out + err)
+                self.assertNotIn(NAME, out + err)
+                self.assertNotIn(OTHER, out + err)
+            self.assertTrue(second_entered.is_set())
+        safe = [(self.root / name).read_text() for name in ("first.safe.txt", "second.safe.txt")]
+        self.assertEqual(set(safe), {"<<NAME_01>>", "<<NAME_02>>"})
+
+    def test_map_updates_are_atomic_under_parallel_regex_runs(self):
+        results = []
+        for i in range(6):
+            number = f"19900002{i:03d}"
+            source = self.fixture(f"parallel-{i}.txt", f"{PHONE} {number}")
+            results.append(self.launch("redact", source, "--case", "regex", "--regex-only"))
+        for process in results:
+            out, err = process.communicate(timeout=10)
+            self.assertEqual(process.returncode, 0, out + err)
+        safe = [file.read_text() for file in self.root.glob("*.safe.txt")]
+        self.assertEqual(len(safe), 6)
+        self.assertEqual({line.split()[0] for line in safe}, {"<<PHONE_01>>"})
+        self.assertEqual(len({line.split()[1] for line in safe}), 6)
+        self.assertEqual(audit_entries(self, self.vault), [
+            {"channel": "cli", "action": "redact", "case": "regex", "format": ".txt",
+             "counts": {"NAME": 0, "ID": 0, "PHONE": 2}, "unmatched": 0, "status": "ok", "error_code": ""}
+        ] * 6)
+
+    def test_docx_markdown_template_fill_preserves_structure(self):
+        source = self.root / "word.docx"
+        build_docx(source)
+        original = source.read_bytes()
+        before = paragraphs(source)
+        with mock_ollama(lambda *_: names_response(NAME, OTHER)) as url:
+            self.execute("redact", source, "--case", "word", "--ollama-url", url)
+        safe = self.root / "word.safe.md"
+        text = safe.read_text()
+        self.assertIn("<!-- P0001 -->\n记录：<<NAME_01>>到场。", text)
+        self.assertIn("<!-- T001.R01.C01 -->\n证件<<ID_01>>", text)
+        self.assertIn("<!-- T001.R01.C01.P02 -->\n备注", text)
+        self.assertIn("<!-- H001.P0001 -->\n页眉：<<NAME_02>>", text)
+        self.assertIn("<!-- F001.P0001 -->\n电话<<PHONE_01>>", text)
+        self.assertIn(r"核验\n路径 A\\n", text)
+        self.assertNotIn(NAME, text)
+        self.assertNotIn(OTHER, text)
+        self.assertNotIn(ID18, text)
+        self.assertNotIn(PHONE.replace("-", "‑"), text)
+        edited = self.fixture("edited.safe.md", text.replace("到场。", "先到场。")
+                              .replace("证件<<ID_01>>", "核对证件<<ID_01>>")
+                              .replace("<!-- P0003 -->\n\n", "<!-- P0003 -->\n补录。\n")
+                              .replace("页眉：", "登记人："))
+        output = self.root / "restored.docx"
+        self.execute("restore", edited, "--case", "word", "--template", source, "-o", output)
+        self.assertEqual(source.read_bytes(), original)
+        expected = {**before, "P0001": f"记录：{NAME}先到场。", "P0003": "补录。",
+                    "T001.R01.C01": f"核对证件{ID18}", "H001.P0001": f"登记人：{OTHER}"}
+        self.assertEqual(paragraphs(output), expected)
+        with zipfile.ZipFile(source) as inp, zipfile.ZipFile(output) as got:
+            self.assertIsNone(got.testzip())
+            self.assertEqual(inp.namelist(), got.namelist())
+            self.assertEqual(inp.read("word/_rels/document.xml.rels"), got.read("word/_rels/document.xml.rels"))
+            body = got.read("word/document.xml")
+            self.assertIn(b'xmlns:w14="urn:synthetic-test"', body)
+            self.assertIn(b'mc:Ignorable="w14"', body)
+            xml = ET.fromstring(body)
+            namespaces = {"w": W}
+            self.assertIsNotNone(xml.find(".//w:pStyle", namespaces))
+            self.assertIsNotNone(xml.find(".//w:rPr/w:b", namespaces))
+            self.assertIsNotNone(xml.find(".//w:rPr/w:i", namespaces))
+            self.assertIsNotNone(xml.find(".//w:tbl/w:tr/w:tc", namespaces))
+            self.assertIsNotNone(xml.find(".//w:sectPr/w:headerReference", namespaces))
+
+    def test_docx_missing_duplicate_or_added_paragraph_falls_back_to_clean_markdown(self):
+        source = self.root / "word.docx"
+        build_docx(source)
+        deny = self.fixture("deny.txt", f"{NAME}\n{OTHER}")
+        self.execute("redact", source, "--case", "word", "--regex-only", "--deny", deny)
+        safe = (self.root / "word.safe.md").read_text()
+        changes = (
+            safe.replace("<!-- P0001 -->", "<!-- P0001 broken -->"),
+            safe.replace("<!-- P0002 -->", "<!-- P0001 -->"),
+            safe.replace("<!-- P0002 -->", "<!-- P0099 -->"),
+            safe.replace("到场。", "到场。\n\n新增段落。"),
+        )
+        for index, contents in enumerate(changes):
+            with self.subTest(index=index):
+                edited = self.fixture(f"edited-{index}.safe.md", contents)
+                requested = self.root / f"wanted-{index}.docx"
+                stdout, _ = self.execute("restore", edited, "--case", "word", "--template", source, "-o", requested)
+                fallback = requested.with_suffix(".md")
+                self.assertIn("FALLBACK_MD reason=ANCHOR_LAYOUT", stdout)
+                self.assertIn(str(fallback), stdout)
+                self.assertFalse(requested.exists())
+                plain = fallback.read_text()
+                self.assertIn(NAME, plain)
+                self.assertIn(OTHER, plain)
+                self.assertIn(ID18, plain)
+                self.assertNotIn("<!--", plain)
+                self.assertNotIn("<<", plain)
+        self.assertIn("新增段落。", (self.root / "wanted-3.md").read_text())
+
+    def test_docx_direct_redact_restore_preserves_run_properties(self):
+        source = self.root / "word.docx"
+        build_docx(source)
+        deny = self.fixture("deny.txt", f"{NAME}\n{OTHER}")
+        original = source.read_bytes()
+        self.execute("redact", source, "--case", "word", "--regex-only", "--deny", deny, "--keep-docx")
+        safe = self.root / "word.safe.docx"
+        contents = paragraphs(safe)
+        self.assertEqual(contents["P0001"], "记录：<<NAME_01>>到场。")
+        self.assertEqual(contents["T001.R01.C01"], "证件<<ID_01>>")
+        self.assertEqual(contents["H001.P0001"], "页眉：<<NAME_02>>")
+        self.assertEqual(contents["F001.P0001"], "电话<<PHONE_01>>")
+        with zipfile.ZipFile(safe) as package:
+            xml = ET.fromstring(package.read("word/document.xml"))
+            first_run = xml.find(f".//{{{W}}}r")
+            self.assertEqual(first_run.findtext(f"{{{W}}}t"), "记录：<<NAME_01>>")
+            self.assertIsNotNone(first_run.find(f"{{{W}}}rPr/{{{W}}}b"))
+        self.execute("restore", safe, "--case", "word")
+        restored = self.root / "word.restored.docx"
+        self.assertEqual(paragraphs(restored), paragraphs(source))
+        self.assertEqual(source.read_bytes(), original)
+        with zipfile.ZipFile(restored) as package:
+            self.assertIsNone(package.testzip())
+
+    def test_docx_template_restores_literal_backslash_in_manual_mapping(self):
+        source = self.root / "word.docx"
+        build_docx(source)
+        deny = self.fixture("deny.txt", r"A\n")
+        self.execute("redact", source, "--case", "word", "--regex-only", "--deny", deny)
+        safe = self.root / "word.safe.md"
+        self.assertIn(r"核验\n路径 <<NAME_01>>", safe.read_text())
+        self.execute("restore", safe, "--case", "word", "--template", source)
+        self.assertEqual(paragraphs(self.root / "word.restored.docx"), paragraphs(source))
+
+
+if __name__ == "__main__":
+    unittest.main()

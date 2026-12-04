@@ -1,0 +1,95 @@
+# Veil
+
+[简体中文](README_CN.md)
+
+Veil replaces supported personal information with reversible placeholders before you share a document or table preview. A local vault keeps the placeholder map. The Python CLI and stdio MCP server use the standard library. The optional menu bar app uses AppKit and SwiftUI.
+
+- Redact Markdown, plain text, and Word (.docx), then restore into a new file. Word paragraph anchors let you apply edited Markdown to the original layout.
+- Match full-width and half-width Chinese mobile and ID numbers. Detect names using local rules and Ollama with HaS.
+- Scan recognized name columns across CSV and XLSX files. Return redacted headers and a configurable sample, defaulting to five rows.
+- Reuse placeholders within a case and monitor operations through a local audit log of counts and outcomes.
+
+```mermaid
+flowchart LR
+    A[Local document or table] --> B[Rules and local Ollama]
+    B --> C[Redacted text or preview]
+    B --> D[Private placeholder map]
+    C --> E[Edited redacted document]
+    E --> F[Local restore and verification]
+    D --> F
+    F --> G[New restored file]
+```
+
+## Install
+
+Use Python 3.8 or newer on macOS or Linux. For model-assisted name detection, install and start [Ollama](https://ollama.com/download). The menu bar app requires Apple silicon, macOS 13 or newer, and Apple tools with a Swift 6 compiler.
+
+Download the 397 MB Q4 GGUF from the [HaS model repository](https://huggingface.co/xuanwulab/HaS_4.0_0.6B_GGUF/blob/main/has_4.0_0.6B_q4.gguf). Place it beside the [Modelfile](Modelfile.has-4.0-0.6b). The template sets a 4,096-token context. Peak memory was approximately 915 MB on an Apple silicon reference configuration and varies by runtime and hardware.
+
+```sh
+ollama create has-4.0-0.6b -f Modelfile.has-4.0-0.6b
+bash scripts/install.sh
+export PATH="$HOME/.local/bin:$PATH"
+veil-redact status
+```
+
+The installer creates `veil-redact` and `veil-mcp` symlinks in `~/.local/bin`. Keep the checkout at its installed location. You can also run `python3 local_redact.py` or `python3 safe_redact_mcp.py` directly.
+
+## CLI
+
+```sh
+veil-redact redact notes.md --case demo -o notes.safe.md
+veil-redact table contacts.xlsx --case demo --sample-rows 5
+veil-redact restore notes.safe.md --case demo -o notes.restored.md
+```
+
+For Word, run `veil-redact redact draft.docx --case demo -o draft.safe.md`, keep the paragraph anchors while editing, and run `veil-redact restore draft.safe.md --case demo --template draft.docx -o draft.restored.docx`. Use `veil-redact --help` for session, inspection, and purge commands. The local `inspect` command displays plaintext mappings. Use it in a private terminal.
+
+## MCP
+
+Add a local stdio server in your MCP client. Replace the example paths with your own.
+
+```json
+{
+  "mcpServers": {
+    "veil": {
+      "command": "/absolute/path/to/.local/bin/veil-mcp",
+      "env": {
+        "VEIL_HOME": "/absolute/path/to/private-vault",
+        "VEIL_PROTECTED_DIRS": "/absolute/path/to/references:/absolute/path/to/archive"
+      }
+    }
+  }
+}
+```
+
+- `read_redacted(path, case)` returns redacted text. A DOCX returns anchored Markdown.
+- `inspect_table_redacted(path, case, sample_rows=5)` registers the name columns locally and returns a redacted preview.
+- `write_restored(output_path, content, case, template_path=…)` publishes a new text file or restores anchored Markdown into a new DOCX using a template.
+
+Use the same non-identifying case ID across related calls. Set `VEIL_HOME` to change the default vault at `~/.local/state/veil`. Set `VEIL_PROTECTED_DIRS` to a colon-separated list of directories whose contents the MCP server must protect from writes. These paths support tilde expansion. The default and configured vaults are always protected from MCP reads and writes. `OLLAMA_HOST` can override the default detection endpoint at `http://127.0.0.1:11434` with another loopback URL.
+
+## macOS menu bar
+
+```sh
+bash scripts/install.sh --with-menubar
+open "$HOME/Applications/Veil.app"
+```
+
+The shield shows local Ollama and model status, operation counts, and recent audit activity. Click outside the panel or press Esc to dismiss it. To build just the app, run `bash menubar/build.sh`. Set `INSTALL_DIR` to change the app destination. With `--install-launchagent`, the build also writes `~/Library/LaunchAgents/dev.veil.app.plist` with the current `VEIL_HOME` when set. The installer generates the same file in menu bar mode. The agent is available at the next login.
+
+## Security boundaries
+
+- Local Ollama requests stay on loopback, bypass proxies, and reject redirects. Veil serializes access with a vault lock. If required model detection fails, the operation stops. Explicit `--regex-only` or MCP `regex_only=true` skips model detection and can miss unlabeled names.
+- The vault uses mode `0700` for its directories and `0600` for maps and audit logs. Maps contain reversible plaintext values. The audit log records counts, outcomes, a case label, and a file format. It omits mapped values and source paths. Use case labels that contain no personal information.
+- MCP writes check the opened directory handle and refuse protected paths, the original template, and existing destination files. Unknown placeholders block restoration by default. The explicit `allow_unmatched` override reports residual placeholders.
+- Review redacted material before sharing. Name detection is imperfect, and the document pass covers supported text containers. For workflows involving Word metadata, images, or embedded files, review those separately.
+
+## Development
+
+```sh
+python3 -B -W error -m unittest discover -s tests -v
+bash menubar/self-test.sh
+```
+
+[MIT License](LICENSE)
