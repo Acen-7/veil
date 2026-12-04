@@ -24,16 +24,25 @@ flowchart LR
 
 Use Python 3.8 or newer on macOS or Linux. For model-assisted name detection, install and start [Ollama](https://ollama.com/download). The menu bar app requires Apple silicon, macOS 13 or newer, and Apple tools with a Swift 6 compiler.
 
-Download the 397 MB Q4 GGUF from the [HaS model repository](https://huggingface.co/xuanwulab/HaS_4.0_0.6B_GGUF/blob/main/has_4.0_0.6B_q4.gguf). Place it beside the [Modelfile](Modelfile.has-4.0-0.6b). The template sets a 4,096-token context. Peak memory was approximately 915 MB on an Apple silicon reference configuration and varies by runtime and hardware.
+One-line install (clones to `~/.local/share/veil` by default, override with `VEIL_SRC_DIR`):
 
 ```sh
-ollama create has-4.0-0.6b -f Modelfile.has-4.0-0.6b
-bash scripts/install.sh
+# CLI + MCP server
+curl -fsSL https://raw.githubusercontent.com/Acen-7/veil/main/scripts/install.sh | bash
+
+# CLI + MCP server + macOS menu bar app (Apple silicon)
+curl -fsSL https://raw.githubusercontent.com/Acen-7/veil/main/scripts/install.sh | bash -s -- --with-menubar
+```
+
+Then download the 397 MB Q4 GGUF from the [HaS model repository](https://huggingface.co/xuanwulab/HaS_4.0_0.6B_GGUF/blob/main/has_4.0_0.6B_q4.gguf), place it beside [Modelfile.has-4.0-0.6b](Modelfile.has-4.0-0.6b) (inside `~/.local/share/veil` or your local checkout), and register the model. The template sets a 4,096-token context. Peak memory was approximately 915 MB on an Apple silicon reference configuration and varies by runtime and hardware.
+
+```sh
+ollama create has-4.0-0.6b -f ~/.local/share/veil/Modelfile.has-4.0-0.6b
 export PATH="$HOME/.local/bin:$PATH"
 veil-redact status
 ```
 
-The installer creates `veil-redact` and `veil-mcp` symlinks in `~/.local/bin`. Keep the checkout at its installed location. You can also run `python3 local_redact.py` or `python3 safe_redact_mcp.py` directly.
+From a local checkout, you can also run `bash scripts/install.sh` (or `--with-menubar`). The installer creates `veil-redact` and `veil-mcp` symlinks in `~/.local/bin` pointing to the checkout. Keep the checkout at its installed location, or run `python3 local_redact.py` and `python3 safe_redact_mcp.py` directly.
 
 ## CLI
 

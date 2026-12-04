@@ -24,16 +24,25 @@ flowchart LR
 
 命令行和 MCP 支持 macOS 或 Linux，需要 Python 3.8 或更高版本。模型辅助姓名识别需要安装并启动 [Ollama](https://ollama.com/download)。状态栏应用需要 Apple 芯片、macOS 13 或更高版本，以及带 Swift 6 编译器的 Apple 开发工具。
 
-从 [HaS 模型仓库](https://huggingface.co/xuanwulab/HaS_4.0_0.6B_GGUF/blob/main/has_4.0_0.6B_q4.gguf) 下载 397 MB 的 Q4 GGUF，放在 [Modelfile](Modelfile.has-4.0-0.6b) 同目录。模板将上下文设为 4,096 token。Apple 芯片参考配置的峰值内存约为 915 MB，实际占用随硬件和运行环境变化。
+一键安装（默认克隆到 `~/.local/share/veil`，可用 `VEIL_SRC_DIR` 自定义目录）：
 
 ```sh
-ollama create has-4.0-0.6b -f Modelfile.has-4.0-0.6b
-bash scripts/install.sh
+# 仅安装命令行与 MCP 服务
+curl -fsSL https://raw.githubusercontent.com/Acen-7/veil/main/scripts/install.sh | bash
+
+# 同时安装 macOS 状态栏应用（Apple 芯片）
+curl -fsSL https://raw.githubusercontent.com/Acen-7/veil/main/scripts/install.sh | bash -s -- --with-menubar
+```
+
+接着从 [HaS 模型仓库](https://huggingface.co/xuanwulab/HaS_4.0_0.6B_GGUF/blob/main/has_4.0_0.6B_q4.gguf) 下载 397 MB 的 Q4 GGUF，放在 [Modelfile.has-4.0-0.6b](Modelfile.has-4.0-0.6b) 同目录（`~/.local/share/veil` 或本地仓库目录）并创建模型。模板将上下文设为 4,096 token。Apple 芯片参考配置的峰值内存约为 915 MB，实际占用随硬件和运行环境变化。
+
+```sh
+ollama create has-4.0-0.6b -f ~/.local/share/veil/Modelfile.has-4.0-0.6b
 export PATH="$HOME/.local/bin:$PATH"
 veil-redact status
 ```
 
-安装脚本在 `~/.local/bin` 下创建 `veil-redact` 和 `veil-mcp` 软链接。请保留安装时的仓库位置，也可以直接运行 `python3 local_redact.py` 或 `python3 safe_redact_mcp.py`。
+如果已手动克隆仓库，也可以在仓库目录直接运行 `bash scripts/install.sh`（或加 `--with-menubar`）。安装脚本会在 `~/.local/bin` 下创建 `veil-redact` 和 `veil-mcp` 软链接。请保留安装时的仓库位置，也可以直接运行 `python3 local_redact.py` 或 `python3 safe_redact_mcp.py`。
 
 ## 命令行
 
