@@ -89,5 +89,113 @@ struct SelfTest {
         let hardlink = await reader.snapshot()
         precondition(hardlink.all.recent.isEmpty)
         print("PASS audit rotation, cached refresh, 30-row limit and symbolic/hard link rejection")
+
+        // BadgeAccumulator tests: fresh burst starts at 1, short-interval stacks, long-interval resets, redact vs restore switch, 99+ cap.
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+        var acc = BadgeAccumulator(comboWindow: 6.0)
+        precondition(acc.current == nil && !acc.isAnimating)
+
+        // Ignored: blocked / zero-count / other actions
+        let ignored = AuditParser.parseInOrder(Data("""
+        {"ts":"2026-12-04T15:00:00+08:00","channel":"mcp","action":"read_redacted","counts":{"NAME":0},"status":"ok"}
+        {"ts":"2026-12-04T15:00:01+08:00","channel":"mcp","action":"read_redacted","counts":{"NAME":4},"status":"blocked","error_code":"OUTPUT_PROTECTED"}
+        {"ts":"2026-12-04T15:00:02+08:00","channel":"mcp","action":"custom_op","counts":{"NAME":2},"status":"ok"}
+        """.utf8))
+        precondition(!acc.record(ignored, at: t0) && acc.current == nil)
+
+        // Single redact burst of 4: starts displayed at 1, rolls up to 4
+        let burst1 = AuditParser.parseInOrder(Data("""
+        {"ts":"2026-12-04T15:00:03+08:00","channel":"mcp","action":"read_redacted","counts":{"NAME":3,"PHONE":1},"status":"ok"}
+        """.utf8))
+        precondition(acc.record(burst1, at: t0))
+        precondition(acc.current == BadgeSnapshot(kind: .redact, displayedCount: 1, targetCount: 4))
+        precondition(acc.isAnimating)
+        while acc.stepDisplay() {}
+        precondition(acc.current == BadgeSnapshot(kind: .redact, displayedCount: 4, targetCount: 4))
+        precondition(!acc.isAnimating)
+
+        // Short interval (3s later): table inspect (also .redact) stacks onto 4 -> 7
+        let burst2 = AuditParser.parseInOrder(Data("""
+        {"ts":"2026-12-04T15:00:06+08:00","channel":"mcp","action":"inspect_table_redacted","counts":{"NAME":2,"ID":1},"status":"ok"}
+        """.utf8))
+        precondition(acc.record(burst2, at: t0.addingTimeInterval(3.0)))
+        precondition(acc.current?.kind == .redact && acc.current?.targetCount == 7 && acc.current?.displayedCount == 5)
+        while acc.stepDisplay() {}
+        precondition(acc.current == BadgeSnapshot(kind: .redact, displayedCount: 7, targetCount: 7))
+
+        // Short interval (2s later): restore switches kind to .restore (green) and starts fresh from 1 -> 2
+        let burstRestore = AuditParser.parseInOrder(Data("""
+        {"ts":"2026-12-04T15:00:08+08:00","channel":"mcp","action":"write_restored","counts":{"NAME":2},"status":"ok"}
+        """.utf8))
+        precondition(acc.record(burstRestore, at: t0.addingTimeInterval(5.0)))
+        precondition(acc.current == BadgeSnapshot(kind: .restore, displayedCount: 1, targetCount: 2))
+        while acc.stepDisplay() {}
+        precondition(acc.current == BadgeSnapshot(kind: .restore, displayedCount: 2, targetCount: 2))
+
+        // Long interval (7s after last event): expires and next event restarts from 1
+        precondition(!acc.expireIfNeeded(at: t0.addingTimeInterval(10.5)))
+        precondition(acc.expireIfNeeded(at: t0.addingTimeInterval(11.1)))
+        precondition(acc.current == nil)
+        precondition(acc.record(burst1, at: t0.addingTimeInterval(12.0)))
+        precondition(acc.current == BadgeSnapshot(kind: .redact, displayedCount: 1, targetCount: 4))
+
+        // Large count caps display text at "99+" while keeping exact targetCount
+        precondition(acc.record(kind: .redact, delta: 150, at: t0.addingTimeInterval(13.0)))
+        while acc.stepDisplay() {}
+        precondition(acc.current?.targetCount == 154 && acc.current?.text == "99+")
+        print("PASS BadgeAccumulator short-interval stacking, long-interval reset, redact/restore switch and 99+ cap")
+
+        // AuditTailer tests: baseline ignores history, incremental append, partial line buffering, rotation, creation from missing.
+        let tailRoot = root.appendingPathComponent("tail-test", isDirectory: true)
+        try fm.createDirectory(at: tailRoot, withIntermediateDirectories: true)
+        let tailAudit = tailRoot.appendingPathComponent("audit.jsonl")
+        let line1 = #"{"ts":"2026-12-04T15:00:00+08:00","channel":"mcp","action":"read_redacted","counts":{"NAME":2},"status":"ok"}"# + "\n"
+        let line2 = #"{"ts":"2026-12-04T15:00:01+08:00","channel":"cli","action":"redact","counts":{"PHONE":1},"status":"ok"}"# + "\n"
+        let line3 = #"{"ts":"2026-12-04T15:00:02+08:00","channel":"mcp","action":"write_restored","counts":{"NAME":3},"status":"ok"}"# + "\n"
+        let line4 = #"{"ts":"2026-12-04T15:00:03+08:00","channel":"mcp","action":"inspect_table_redacted","counts":{"ID":2},"status":"ok"}"# + "\n"
+
+        try Data((line1 + line2).utf8).write(to: tailAudit)
+        let tailer = AuditTailer(root: tailRoot)
+        // Baseline read returns nothing for historical lines
+        let baseline = await tailer.poll()
+        precondition(baseline.isEmpty)
+        let idle = await tailer.poll()
+        precondition(idle.isEmpty)
+
+        // Append partial line without newline -> should wait
+        let partial = String(line3.prefix(20))
+        let rest = String(line3.dropFirst(20))
+        let fh = try FileHandle(forWritingTo: tailAudit)
+        try fh.seekToEnd()
+        try fh.write(contentsOf: Data(partial.utf8))
+        try fh.synchronize()
+        let partialPoll = await tailer.poll()
+        precondition(partialPoll.isEmpty)
+
+        // Finish line3 -> emits exactly line3
+        try fh.write(contentsOf: Data(rest.utf8))
+        try fh.close()
+        let appended = await tailer.poll()
+        precondition(appended.count == 1 && appended[0].kind == .restore && appended[0].counts.total == 3)
+        let afterAppendIdle = await tailer.poll()
+        precondition(afterAppendIdle.isEmpty)
+
+        // Atomic rotation keeping tail + adding line4 -> emits only line4
+        try Data((line2 + line3 + line4).utf8).write(to: tailAudit, options: .atomic)
+        let afterRotate = await tailer.poll()
+        precondition(afterRotate.count == 1 && afterRotate[0].kind == .redact && afterRotate[0].counts.total == 2)
+        let afterRotateIdle = await tailer.poll()
+        precondition(afterRotateIdle.isEmpty)
+
+        // Starting from missing file, then creating audit.jsonl -> emits the newly created line
+        let freshRoot = root.appendingPathComponent("tail-fresh", isDirectory: true)
+        try fm.createDirectory(at: freshRoot, withIntermediateDirectories: true)
+        let freshTailer = AuditTailer(root: freshRoot)
+        let freshMissing = await freshTailer.poll()
+        precondition(freshMissing.isEmpty)
+        try Data(line1.utf8).write(to: freshRoot.appendingPathComponent("audit.jsonl"))
+        let created = await freshTailer.poll()
+        precondition(created.count == 1 && created[0].kind == .redact && created[0].counts.total == 2)
+        print("PASS AuditTailer baseline, partial lines, incremental append, atomic rotation and fresh creation")
     }
 }

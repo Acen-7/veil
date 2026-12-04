@@ -135,24 +135,43 @@ final class DashboardModel: ObservableObject {
     @Published private(set) var refreshing = false
 
     var onOllamaChange: ((OllamaState) -> Void)?
+    var onBadgeChange: ((BadgeSnapshot?) -> Void)?
+
     private let root = VaultReader.configuredRoot
     private lazy var vault = VaultReader(root: root)
+    private lazy var tailer = AuditTailer(root: root)
     private let probe = OllamaProbe()
-    private lazy var watcher = AuditWatcher(root: root) { [weak self] in self?.refreshAudit() }
+    private lazy var watcher = AuditWatcher(root: root) { [weak self] in self?.handleAuditFileChange() }
+    private var badge = BadgeAccumulator()
     private var timer: Timer?
+    private var badgeTickTimer: Timer?
+    private var badgeHideTimer: Timer?
     private var networkTask: Task<Void, Never>?
     private var auditTask: Task<Void, Never>?
+    private var tailTask: Task<Void, Never>?
     private var auditPending = false
+    private var tailPending = false
     private var visible = false
+
+    func startMonitoring() {
+        watcher.start()
+        pollLiveBadge()
+    }
+
+    func stopMonitoring() {
+        watcher.stop()
+        timer?.invalidate()
+        timer = nil
+        cancelBadgeTimers()
+    }
 
     func setVisible(_ shown: Bool) {
         visible = shown
         timer?.invalidate()
+        watcher.start()
         if shown {
-            watcher.start()
             refreshAudit()
         } else {
-            watcher.stop()
             auditPending = false
         }
         refreshOllama()
@@ -166,8 +185,15 @@ final class DashboardModel: ObservableObject {
     }
 
     func refresh() {
+        watcher.start()
         refreshOllama()
+        pollLiveBadge()
         refreshAudit()
+    }
+
+    private func handleAuditFileChange() {
+        pollLiveBadge()
+        if visible { refreshAudit() }
     }
 
     private func refreshOllama() {
@@ -198,5 +224,96 @@ final class DashboardModel: ObservableObject {
             } while visible && auditPending
             auditTask = nil
         }
+    }
+
+    private func pollLiveBadge() {
+        guard tailTask == nil else {
+            tailPending = true
+            return
+        }
+        tailTask = Task {
+            repeat {
+                tailPending = false
+                let events = await tailer.poll()
+                if !events.isEmpty {
+                    ingestBadgeEvents(events)
+                }
+            } while tailPending
+            tailTask = nil
+        }
+    }
+
+    private func ingestBadgeEvents(_ events: [AuditEvent]) {
+        let now = Date()
+        let expired = badge.expireIfNeeded(at: now)
+        let changed = badge.record(events, at: now)
+        if changed {
+            onBadgeChange?(badge.current)
+            scheduleBadgeTimers()
+        } else if expired {
+            onBadgeChange?(nil)
+            cancelBadgeTimers()
+        }
+    }
+
+    private func scheduleBadgeTimers() {
+        badgeHideTimer?.invalidate()
+        badgeHideTimer = nil
+
+        if badge.isAnimating {
+            if badgeTickTimer == nil {
+                let tick = Timer(timeInterval: 0.042, repeats: true) { [weak self] _ in
+                    Task { @MainActor in self?.stepBadge() }
+                }
+                RunLoop.main.add(tick, forMode: .common)
+                badgeTickTimer = tick
+            }
+        } else {
+            badgeTickTimer?.invalidate()
+            badgeTickTimer = nil
+            scheduleBadgeHide()
+        }
+    }
+
+    private func stepBadge() {
+        if badge.stepDisplay() {
+            onBadgeChange?(badge.current)
+        }
+        if !badge.isAnimating {
+            badgeTickTimer?.invalidate()
+            badgeTickTimer = nil
+            scheduleBadgeHide()
+        }
+    }
+
+    private func scheduleBadgeHide() {
+        badgeHideTimer?.invalidate()
+        guard let last = badge.lastEventAt else {
+            badgeHideTimer = nil
+            return
+        }
+        let remaining = max(0.1, badge.comboWindow - Date().timeIntervalSince(last))
+        let hide = Timer(timeInterval: remaining, repeats: false) { [weak self] _ in
+            Task { @MainActor in self?.expireBadge() }
+        }
+        RunLoop.main.add(hide, forMode: .common)
+        badgeHideTimer = hide
+    }
+
+    private func expireBadge() {
+        badgeHideTimer = nil
+        if badge.expireIfNeeded() {
+            cancelBadgeTimers()
+            onBadgeChange?(nil)
+        } else {
+            scheduleBadgeHide()
+        }
+    }
+
+    private func cancelBadgeTimers() {
+        badgeTickTimer?.invalidate()
+        badgeTickTimer = nil
+        badgeHideTimer?.invalidate()
+        badgeHideTimer = nil
     }
 }

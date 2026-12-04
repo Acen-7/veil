@@ -76,7 +76,7 @@ bash scripts/install.sh --with-menubar
 open "$HOME/Applications/Veil.app"
 ```
 
-盾牌图标显示本机 Ollama 和模型状态、操作计数与近期审计活动。点击面板外或按 Esc 可收起面板。单独编译可运行 `bash menubar/build.sh`，用 `INSTALL_DIR` 更改安装位置。传入 `--install-launchagent` 时，构建脚本生成 `~/Library/LaunchAgents/dev.veil.app.plist`，并写入当前已设置的 `VEIL_HOME`。一键安装的状态栏模式也会生成该文件，登录项于下次登录时生效。
+盾牌图标显示本机 Ollama 和模型状态、操作计数与近期审计活动。后台触发脱敏或还原时，盾牌会短暂切换为白底实时实体计数（脱敏蓝色、还原绿色），6 秒内连续操作自动叠加，空闲后淡出归零。点击面板外或按 Esc 可收起面板。单独编译可运行 `bash menubar/build.sh`，用 `INSTALL_DIR` 更改安装位置。传入 `--install-launchagent` 时，构建脚本生成 `~/Library/LaunchAgents/dev.veil.app.plist`，并写入当前已设置的 `VEIL_HOME`。一键安装的状态栏模式也会生成该文件，登录项于下次登录时生效。
 
 ## 安全边界
 

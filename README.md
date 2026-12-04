@@ -76,7 +76,7 @@ bash scripts/install.sh --with-menubar
 open "$HOME/Applications/Veil.app"
 ```
 
-The shield shows local Ollama and model status, operation counts, and recent audit activity. Click outside the panel or press Esc to dismiss it. To build just the app, run `bash menubar/build.sh`. Set `INSTALL_DIR` to change the app destination. With `--install-launchagent`, the build also writes `~/Library/LaunchAgents/dev.veil.app.plist` with the current `VEIL_HOME` when set. The installer generates the same file in menu bar mode. The agent is available at the next login.
+The shield shows local Ollama and model status, operation counts, and recent audit activity. When redaction or restoration runs in the background, the shield briefly switches to a live entity counter (blue for redaction, green for restoration) that accumulates consecutive operations within 6 seconds and fades back after idle. Click outside the panel or press Esc to dismiss it. To build just the app, run `bash menubar/build.sh`. Set `INSTALL_DIR` to change the app destination. With `--install-launchagent`, the build also writes `~/Library/LaunchAgents/dev.veil.app.plist` with the current `VEIL_HOME` when set. The installer generates the same file in menu bar mode. The agent is available at the next login.
 
 ## Security boundaries
 

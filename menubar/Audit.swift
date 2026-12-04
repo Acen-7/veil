@@ -63,10 +63,17 @@ enum AuditResult: Sendable {
     }
 }
 
+enum AuditActionKind: Equatable, Sendable {
+    case redact
+    case restore
+    case other
+}
+
 struct AuditEvent: Identifiable, Sendable {
     let id: Int
     let date: Date
     let action: String
+    let kind: AuditActionKind
     let channel: Channel?
     let format: String
     let counts: EntityCounts
@@ -92,35 +99,40 @@ enum AuditParser {
     }
 
     static func parse(_ data: Data) -> [AuditEvent] {
+        parseInOrder(data).sorted { $0.date == $1.date ? $0.id > $1.id : $0.date > $1.date }
+    }
+
+    static func parseInOrder(_ data: Data) -> [AuditEvent] {
         let decoder = JSONDecoder()
         let dates = ISO8601DateFormatter()
         let fractional = ISO8601DateFormatter()
         fractional.formatOptions.insert(.withFractionalSeconds)
         let formats: Set = [".md", ".txt", ".docx", ".xlsx", ".csv"]
-        let events: [AuditEvent] = data.split(separator: 0x0A).enumerated().compactMap { index, bytes in
+        return data.split(separator: 0x0A).enumerated().compactMap { index, bytes in
             guard let line = try? decoder.decode(Line.self, from: Data(bytes)),
                   !line.action.isEmpty, !line.status.isEmpty,
                   let date = dates.date(from: line.ts) ?? fractional.date(from: line.ts) else { return nil }
             var counts = EntityCounts()
             for entity in Entity.allCases { counts.add(entity, line.counts?[entity.rawValue] ?? 0) }
             let format = line.format?.lowercased() ?? ""
+            let (label, kind) = actionInfo(line.action)
             return AuditEvent(id: index, date: date,
-                              action: actionLabel(line.action),
+                              action: label,
+                              kind: kind,
                               channel: line.channel.flatMap(Channel.init(rawValue:)),
                               format: formats.contains(format) ? format : "",
                               counts: counts,
                               duration: line.duration.flatMap { $0 >= 0 ? $0 : nil },
                               result: result(line.status, code: line.errorCode ?? ""))
         }
-        return events.sorted { $0.date == $1.date ? $0.id > $1.id : $0.date > $1.date }
     }
 
-    private static func actionLabel(_ action: String) -> String {
+    private static func actionInfo(_ action: String) -> (String, AuditActionKind) {
         switch action {
-        case "read_redacted", "redact", "cli_redact": "文档脱敏"
-        case "write_restored", "restore", "cli_restore": "本地还原"
-        case "inspect_table_redacted", "sample_table", "cli_sample", "cli_sample_table", "table": "表格采样"
-        default: "其他操作"
+        case "read_redacted", "redact", "cli_redact": ("文档脱敏", .redact)
+        case "write_restored", "restore", "cli_restore": ("本地还原", .restore)
+        case "inspect_table_redacted", "sample_table", "cli_sample", "cli_sample_table", "table": ("表格采样", .redact)
+        default: ("其他操作", .other)
         }
     }
 
@@ -304,5 +316,308 @@ actor VaultReader {
     private func isRegularFile(_ url: URL) -> Bool {
         guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]) else { return false }
         return values.isRegularFile == true && values.isSymbolicLink == false
+    }
+}
+
+enum BadgeKind: Equatable, Sendable {
+    case redact
+    case restore
+
+    var verb: String {
+        switch self {
+        case .redact: "脱敏"
+        case .restore: "还原"
+        }
+    }
+}
+
+struct BadgeSnapshot: Equatable, Sendable {
+    let kind: BadgeKind
+    let displayedCount: Int
+    let targetCount: Int
+
+    var text: String {
+        displayedCount > 99 ? "99+" : "\(displayedCount)"
+    }
+}
+
+struct BadgeAccumulator: Sendable {
+    static let defaultComboWindow: TimeInterval = 6.0
+
+    let comboWindow: TimeInterval
+    private(set) var kind: BadgeKind?
+    private(set) var targetCount = 0
+    private(set) var displayedCount = 0
+    private(set) var lastEventAt: Date?
+
+    init(comboWindow: TimeInterval = Self.defaultComboWindow) {
+        self.comboWindow = comboWindow
+    }
+
+    var current: BadgeSnapshot? {
+        guard let kind, targetCount > 0, displayedCount > 0 else { return nil }
+        return BadgeSnapshot(kind: kind, displayedCount: displayedCount, targetCount: targetCount)
+    }
+
+    var isAnimating: Bool {
+        kind != nil && displayedCount < targetCount
+    }
+
+    @discardableResult
+    mutating func record(_ events: [AuditEvent], at now: Date = .now) -> Bool {
+        var changed = false
+        for event in events {
+            guard event.result == .success else { continue }
+            let delta = event.counts.total
+            guard delta > 0 else { continue }
+            let eventKind: BadgeKind
+            switch event.kind {
+            case .redact: eventKind = .redact
+            case .restore: eventKind = .restore
+            case .other: continue
+            }
+            if record(kind: eventKind, delta: delta, at: now, preserveStartOnBatch: changed) {
+                changed = true
+            }
+        }
+        return changed
+    }
+
+    @discardableResult
+    mutating func record(kind newKind: BadgeKind, delta: Int, at now: Date = .now) -> Bool {
+        record(kind: newKind, delta: delta, at: now, preserveStartOnBatch: false)
+    }
+
+    private mutating func record(kind newKind: BadgeKind, delta: Int, at now: Date, preserveStartOnBatch: Bool) -> Bool {
+        guard delta > 0 else { return false }
+        let withinWindow: Bool
+        if let last = lastEventAt, now.timeIntervalSince(last) <= comboWindow {
+            withinWindow = true
+        } else {
+            withinWindow = false
+        }
+
+        if withinWindow, self.kind == newKind, targetCount > 0 {
+            let (sum, overflow) = targetCount.addingReportingOverflow(delta)
+            targetCount = overflow ? Int.max : sum
+            if !preserveStartOnBatch, displayedCount < targetCount {
+                displayedCount = nextStep(from: displayedCount, to: targetCount)
+            }
+        } else {
+            self.kind = newKind
+            targetCount = delta
+            displayedCount = 1
+        }
+        lastEventAt = now
+        return true
+    }
+
+    @discardableResult
+    mutating func stepDisplay() -> Bool {
+        guard kind != nil, displayedCount < targetCount else { return false }
+        let next = nextStep(from: displayedCount, to: targetCount)
+        guard next != displayedCount else { return false }
+        displayedCount = next
+        return true
+    }
+
+    @discardableResult
+    mutating func expireIfNeeded(at now: Date = .now) -> Bool {
+        guard let last = lastEventAt, kind != nil else { return false }
+        guard now.timeIntervalSince(last) >= comboWindow else { return false }
+        reset()
+        return true
+    }
+
+    mutating func reset() {
+        kind = nil
+        targetCount = 0
+        displayedCount = 0
+        lastEventAt = nil
+    }
+
+    private func nextStep(from current: Int, to target: Int) -> Int {
+        if current >= 100 { return target }
+        let cappedTarget = min(target, 100)
+        let remaining = cappedTarget - current
+        if remaining <= 0 { return target }
+        let step = max(1, (remaining + 11) / 12)
+        let next = current + step
+        return next >= 100 ? target : min(next, target)
+    }
+}
+
+actor AuditTailer {
+    private static let baselineWindowBytes: off_t = 16_384
+    private static let tailMemoryLines = 8
+    private static let fallbackRecentWindow: TimeInterval = 10
+
+    private let path: String
+    private var initialized = false
+    private var identity: FileIdentity?
+    private var offset: off_t = 0
+    private var tailLines: [Data] = []
+
+    private struct FileIdentity: Equatable {
+        let device: dev_t
+        let inode: ino_t
+    }
+
+    init(root: URL) {
+        self.path = root.appendingPathComponent("audit.jsonl").path
+    }
+
+    func poll(now: Date = .now) -> [AuditEvent] {
+        let descriptor = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard descriptor >= 0 else {
+            initialized = true
+            identity = nil
+            offset = 0
+            tailLines = []
+            return []
+        }
+        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        defer { try? handle.close() }
+        var info = stat()
+        guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1 else {
+            initialized = true
+            identity = nil
+            offset = 0
+            tailLines = []
+            return []
+        }
+
+        let currentID = FileIdentity(device: info.st_dev, inode: info.st_ino)
+        let size = info.st_size
+
+        if !initialized {
+            primeBaseline(handle: handle, identity: currentID, size: size)
+            return []
+        }
+
+        if identity == currentID {
+            if size == offset { return [] }
+            if size > offset {
+                return readIncremental(handle: handle, size: size)
+            }
+        }
+
+        return readReplacedOrCreated(handle: handle, identity: currentID, size: size, now: now)
+    }
+
+    private func primeBaseline(handle: FileHandle, identity currentID: FileIdentity, size: off_t) {
+        initialized = true
+        identity = currentID
+        guard size > 0 else {
+            offset = 0
+            tailLines = []
+            return
+        }
+        let start = max(0, size - Self.baselineWindowBytes)
+        do {
+            try handle.seek(toOffset: UInt64(start))
+            let data = try handle.readToEnd() ?? Data()
+            if let lastNewline = data.lastIndex(of: 0x0A) {
+                offset = start + off_t(lastNewline + 1)
+                let slice = data[..<data.index(after: lastNewline)]
+                var lines = splitNonEmptyLines(Data(slice))
+                if start > 0, !lines.isEmpty { lines.removeFirst() }
+                tailLines = Array(lines.suffix(Self.tailMemoryLines))
+            } else {
+                offset = start > 0 ? size : 0
+                tailLines = []
+            }
+        } catch {
+            offset = size
+            tailLines = []
+        }
+    }
+
+    private func readIncremental(handle: FileHandle, size: off_t) -> [AuditEvent] {
+        do {
+            try handle.seek(toOffset: UInt64(offset))
+            let data = try handle.readToEnd() ?? Data()
+            guard let lastNewline = data.lastIndex(of: 0x0A) else { return [] }
+            let consumed = lastNewline + 1
+            let complete = Data(data.prefix(consumed))
+            offset += off_t(consumed)
+            let newLines = splitNonEmptyLines(complete)
+            if !newLines.isEmpty {
+                tailLines = Array((tailLines + newLines).suffix(Self.tailMemoryLines))
+            }
+            return AuditParser.parseInOrder(complete)
+        } catch {
+            return []
+        }
+    }
+
+    private func readReplacedOrCreated(handle: FileHandle, identity currentID: FileIdentity,
+                                       size: off_t, now: Date) -> [AuditEvent] {
+        let wasMissing = identity == nil
+        let previousTail = tailLines
+        do {
+            try handle.seek(toOffset: 0)
+            let data = try handle.readToEnd() ?? Data()
+            identity = currentID
+            guard let lastNewline = data.lastIndex(of: 0x0A) else {
+                offset = 0
+                tailLines = []
+                return []
+            }
+            let consumed = lastNewline + 1
+            let complete = Data(data.prefix(consumed))
+            offset = off_t(consumed)
+            let allLines = splitNonEmptyLines(complete)
+            tailLines = Array(allLines.suffix(Self.tailMemoryLines))
+
+            if wasMissing {
+                return AuditParser.parseInOrder(complete)
+            }
+            if let trailing = linesAfterPreviousTail(allLines, previousTail: previousTail) {
+                guard !trailing.isEmpty else { return [] }
+                return AuditParser.parseInOrder(joinLines(trailing))
+            }
+            // Replaced with unrelated content: only emit entries timestamped near now.
+            return AuditParser.parseInOrder(complete).filter {
+                abs(now.timeIntervalSince($0.date)) <= Self.fallbackRecentWindow
+            }
+        } catch {
+            return []
+        }
+    }
+
+    private func splitNonEmptyLines(_ data: Data) -> [Data] {
+        data.split(separator: 0x0A).compactMap { slice in
+            slice.isEmpty ? nil : Data(slice)
+        }
+    }
+
+    private func joinLines(_ lines: [Data]) -> Data {
+        var joined = Data()
+        for line in lines {
+            joined.append(line)
+            joined.append(0x0A)
+        }
+        return joined
+    }
+
+    private func linesAfterPreviousTail(_ allLines: [Data], previousTail: [Data]) -> [Data]? {
+        guard !previousTail.isEmpty, !allLines.isEmpty else { return nil }
+        let maxMatch = min(previousTail.count, allLines.count)
+        for length in stride(from: maxMatch, through: 1, by: -1) {
+            let needle = Array(previousTail.suffix(length))
+            let lastStart = allLines.count - length
+            for start in stride(from: lastStart, through: 0, by: -1) {
+                var matched = true
+                for i in 0..<length where allLines[start + i] != needle[i] {
+                    matched = false
+                    break
+                }
+                if matched {
+                    return Array(allLines[(start + length)...])
+                }
+            }
+        }
+        return nil
     }
 }
