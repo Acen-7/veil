@@ -30,9 +30,9 @@ TOOL_SPECS = {
         {"path": "string", "case": "string"}, {"sample_rows": "integer", "regex_only": "boolean"},
     ),
     "write_restored": (
-        "Restore placeholders into a new local file. Use a Word template for anchored text.",
-        {"output_path": "string", "content": "string", "case": "string"},
-        {"template_path": "string", "allow_unmatched": "boolean"},
+        "Restore placeholders into a new local file (.md/.txt/.csv from content; .docx from anchored content + template_path; .xlsx from template_path).",
+        {"output_path": "string", "case": "string"},
+        {"content": "string", "template_path": "string", "allow_unmatched": "boolean"},
     ),
 }
 ARG_TYPES = {"string": str, "boolean": bool, "integer": int}
@@ -138,22 +138,22 @@ def check_output_target(dir_fd, target, template_stat):
         except FileNotFoundError:
             pass
         if os.path.samestat(existing, template_stat):
-            raise redact.RedactError("OUTPUT_SOURCE 输出路径与 Word 模板相同。")
+            raise redact.RedactError("OUTPUT_SOURCE 输出路径与模板文件相同。")
     raise redact.RedactError("OUTPUT_EXISTS 指定输出已存在。")
 
 
-def publish_restored(dir_fd, output, value, word, template_stat):
+def publish_restored(dir_fd, output, value, package, template_stat):
     verify_output_directory(dir_fd, output.parent)
     temporary = ".local-redact-" + uuid4().hex
-    # WordDocument.write reopens the ZIP on the same stream for verification.
-    access = os.O_WRONLY if word is None else os.O_RDWR
+    # WordDocument.write and XlsxDocument.write reopen the ZIP on the same stream for verification.
+    access = os.O_WRONLY if package is None else os.O_RDWR
     fd = os.open(temporary, os.O_CREAT | os.O_EXCL | access | os.O_NOFOLLOW, 0o600, dir_fd=dir_fd)
     try:
-        with os.fdopen(fd, "wb" if word is None else "w+b") as stream:
-            if word is None:
+        with os.fdopen(fd, "wb" if package is None else "w+b") as stream:
+            if package is None:
                 stream.write(value.encode("utf-8"))
             else:
-                word.write(stream)
+                package.write(stream)
             stream.flush()
             os.fsync(stream.fileno())
         verify_output_directory(dir_fd, output.parent)
@@ -166,15 +166,24 @@ def publish_restored(dir_fd, output, value, word, template_stat):
         os.unlink(temporary, dir_fd=dir_fd)
 
 
-def write_restored(output_path, content, case, template_path=None, allow_unmatched=False):
+def write_restored(output_path, case, content=None, template_path=None, allow_unmatched=False):
     output = checked_path(output_path, output=True)
     template = checked_path(template_path) if template_path is not None else None
     suffix = output.suffix.lower()
     if template is not None:
-        if suffix != ".docx" or template.suffix.lower() != ".docx":
-            raise redact.RedactError("TEMPLATE_FORMAT Word 模板和输出文件均须为 .docx。")
-    elif suffix not in redact.TEXT_TYPES:
-        raise redact.RedactError("OUTPUT_FORMAT 文本输出须为 .md 或 .txt，.docx 输出需要模板。")
+        template_suffix = template.suffix.lower()
+        if suffix == ".docx" and template_suffix == ".docx":
+            if content is None:
+                raise redact.RedactError("ARGUMENT Word 模板还原需要提供 content。")
+        elif suffix == ".xlsx" and template_suffix == ".xlsx":
+            if content:
+                raise redact.RedactError("TEMPLATE_FORMAT XLSX 还原直接替换模板内占位符，请勿传入非空 content。")
+        else:
+            raise redact.RedactError("TEMPLATE_FORMAT 模板与输出文件均须同为 .docx 或同为 .xlsx。")
+    elif suffix not in redact.RESTORE_TEXT_TYPES:
+        raise redact.RedactError("OUTPUT_FORMAT 文本输出须为 .md、.txt 或 .csv；.docx 和 .xlsx 输出需要模板。")
+    elif content is None:
+        raise redact.RedactError("ARGUMENT 文本输出需要提供 content。")
     vault = redact.Vault()
     _, _, map_file = vault.config(SimpleNamespace(case=case))
     usage = redact.new_usage()
@@ -182,16 +191,22 @@ def write_restored(output_path, content, case, template_path=None, allow_unmatch
         template_stat = template.stat() if template is not None else None
         check_output_target(dir_fd, output.name, template_stat)
         mapping = vault.load(map_file)
-        value = redact.restore_text(content, mapping, usage, encode=template is not None)
-        unmatched = redact.remaining_tokens(value)
-        redact.check_unmatched(unmatched, allow_unmatched)
-        word = None
-        if template is not None:
-            word = redact.WordDocument(template)
-            word.fill(value.replace("\r\n", "\n"))
-            unmatched = sum(redact.remaining_tokens(paragraph.text()) for paragraph in word.paragraphs)
+        package = None
+        value = None
+        if suffix == ".xlsx":
+            package = redact.XlsxDocument(template)
+            unmatched = package.restore(mapping, usage)
             redact.check_unmatched(unmatched, allow_unmatched)
-        publish_restored(dir_fd, output, value, word, template_stat)
+        else:
+            value = redact.restore_text(content, mapping, usage, encode=template is not None)
+            unmatched = redact.remaining_tokens(value)
+            redact.check_unmatched(unmatched, allow_unmatched)
+            if template is not None:
+                package = redact.WordDocument(template)
+                package.fill(value.replace("\r\n", "\n"))
+                unmatched = sum(redact.remaining_tokens(paragraph.text()) for paragraph in package.paragraphs)
+                redact.check_unmatched(unmatched, allow_unmatched)
+        publish_restored(dir_fd, output, value, package, template_stat)
     return {"output_path": redact.safe_label(output, mapping.entries.values()),
             "format": suffix[1:], "counts": redact.usage_counts(usage),
             "verified": unmatched == 0, "unmatched": unmatched}

@@ -37,6 +37,8 @@ DEFAULT_VAULT = "~/.local/state/veil"
 OLLAMA_HELP = "请在本机运行 ollama serve，并确认所选模型已安装。"
 TEXT_TYPES = {".md", ".txt"}
 TABLE_TYPES = {".csv", ".xlsx"}
+RESTORE_TEXT_TYPES = TEXT_TYPES | {".csv"}
+RESTORE_TYPES = RESTORE_TEXT_TYPES | {".docx", ".xlsx"}
 CASE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}")
 SESSION_ID = re.compile(r"[0-9a-f]{32}")
 STOP_NAMES = set("""
@@ -797,18 +799,28 @@ def word_paragraphs(document, prefix):
 
 
 class SafeTreeBuilder(ElementTree.TreeBuilder):
+    def __init__(self, code="DOCX_XML", label="DOCX"):
+        super().__init__()
+        self.code = code
+        self.label = label
+
     def doctype(self, name, pubid, system):
-        raise RedactError("DOCX_XML DOCX 部件包含不支持的文档类型声明。")
+        raise RedactError(f"{self.code} {self.label} 部件包含不支持的文档类型声明。")
 
 
-def read_word_xml(data):
+def read_ooxml(data, *, code="DOCX_XML", label="DOCX"):
     # Keep prefix declarations used only by mc:Ignorable and similar attributes.
-    ElementTree.fromstring(data, parser=ElementTree.XMLParser(target=SafeTreeBuilder()))
+    ElementTree.fromstring(data, parser=ElementTree.XMLParser(target=SafeTreeBuilder(code, label)))
     return minidom.parseString(data)
 
 
+def read_word_xml(data):
+    return read_ooxml(data, code="DOCX_XML", label="DOCX")
+
+
 def xlsx_xml(package, name):
-    return ElementTree.fromstring(package.read(name), parser=ElementTree.XMLParser(target=SafeTreeBuilder()))
+    return ElementTree.fromstring(package.read(name),
+                                  parser=ElementTree.XMLParser(target=SafeTreeBuilder("XLSX_XML", "XLSX")))
 
 
 def xlsx_strings(node, namespace):
@@ -823,12 +835,13 @@ def xlsx_strings(node, namespace):
     return "".join(pieces)
 
 
-def package_member(target):
+def package_member(target, base="xl"):
     url = urlsplit(target)
     if url.scheme or url.netloc or url.query or url.fragment:
         raise ValueError
     path = unquote(url.path)
-    member = posixpath.normpath(path.lstrip("/") if path.startswith("/") else "xl/" + path)
+    joined = path.lstrip("/") if path.startswith("/") else (f"{base}/{path}" if base else path)
+    member = posixpath.normpath(joined)
     if not member or member.startswith("../") or member == "..":
         raise ValueError
     return member
@@ -940,6 +953,272 @@ def xlsx_sheets(path):
             relation = internal[rel_id]
             if relation.attrib["Type"].endswith("/worksheet"):
                 yield sheet.attrib["name"], xlsx_rows(package, package_member(relation.attrib["Target"]), shared)
+
+
+XLSX_NAMESPACES = {
+    "http://schemas.openxmlformats.org/spreadsheetml/2006/main",
+    "http://purl.oclc.org/ooxml/spreadsheetml/main",
+}
+XLSX_REL_NAMESPACES = {
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+    "http://purl.oclc.org/ooxml/officeDocument/relationships",
+}
+XLSX_HEADER_FOOTER_TAGS = {"oddHeader", "oddFooter", "evenHeader", "evenFooter", "firstHeader", "firstFooter"}
+XLSX_SHEET_INVALID = re.compile(r"[:\\/?*\[\]]")
+
+
+def xlsx_dom_elements(root, name=None):
+    for node in root.getElementsByTagName("*"):
+        if node.namespaceURI in XLSX_NAMESPACES and (name is None or node.localName == name):
+            yield node
+
+
+def xlsx_dom_children(node, name=None):
+    for child in node.childNodes:
+        if (child.nodeType == Node.ELEMENT_NODE and child.namespaceURI in XLSX_NAMESPACES
+                and (name is None or child.localName == name)):
+            yield child
+
+
+def dom_text_value(node):
+    return "".join(child.data for child in node.childNodes
+                   if child.nodeType in (Node.TEXT_NODE, Node.CDATA_SECTION_NODE))
+
+
+def set_dom_text(node, value, *, preserve_space=False):
+    if preserve_space:
+        node.setAttributeNS("http://www.w3.org/XML/1998/namespace", "xml:space", "preserve")
+    for child in tuple(node.childNodes):
+        if child.nodeType in (Node.TEXT_NODE, Node.CDATA_SECTION_NODE):
+            node.removeChild(child)
+    if value:
+        node.appendChild(node.ownerDocument.createTextNode(value))
+
+
+def xlsx_rich_text_nodes(container):
+    nodes = []
+    for child in xlsx_dom_children(container):
+        if child.localName == "t":
+            nodes.append(child)
+        elif child.localName == "r":
+            nodes.extend(xlsx_dom_children(child, "t"))
+    return nodes
+
+
+def restore_dom_nodes(nodes, mapping, usage, *, preserve_space=True):
+    pieces = []
+    offset = 0
+    for node in nodes:
+        value = dom_text_value(node)
+        if value:
+            pieces.append((offset, offset + len(value), node, value))
+            offset += len(value)
+    if not pieces:
+        return False, ""
+    full_text = "".join(value for _, _, _, value in pieces)
+    edits = list(restore_edits(full_text, mapping, usage))
+    if not edits:
+        return False, full_text
+    ends = [end for _, end, _, _ in pieces]
+    changes = {}
+    for start, end, new in edits:
+        index = min(bisect_right(ends, start), len(pieces) - 1)
+        while index < len(pieces):
+            first, last, node, _ = pieces[index]
+            if first >= end:
+                break
+            changes.setdefault(node, []).append((max(0, start - first), min(end, last) - first, new))
+            new = ""
+            index += 1
+    for _, _, node, value in pieces:
+        if node in changes:
+            set_dom_text(node, apply_spans(value, changes[node]), preserve_space=preserve_space)
+    return True, "".join(dom_text_value(node) for node in nodes)
+
+
+def restore_dom_element(node, mapping, usage, *, preserve_space=False):
+    original = dom_text_value(node)
+    edits = list(restore_edits(original, mapping, usage))
+    if not edits:
+        return False, original
+    restored = apply_spans(original, edits)
+    set_dom_text(node, restored, preserve_space=preserve_space)
+    return True, restored
+
+
+def xlsx_rel_id(sheet):
+    for index in range(sheet.attributes.length):
+        attr = sheet.attributes.item(index)
+        if attr.localName == "id" and attr.namespaceURI in XLSX_REL_NAMESPACES:
+            return attr.value
+    return None
+
+
+def xlsx_rels_path(member):
+    directory, filename = posixpath.split(member)
+    return f"{directory}/_rels/{filename}.rels" if directory else f"_rels/{filename}.rels"
+
+
+class XlsxDocument:
+    def __init__(self, path):
+        self.path = path
+        self.parts = {}
+        self.shared_member = None
+        self.worksheets = []
+        self.comments = []
+        self.threaded_comments = []
+        try:
+            with zipfile.ZipFile(path) as package:
+                members = package.namelist()
+                member_set = set(members)
+                if (len(members) != len(member_set)
+                        or not {"[Content_Types].xml", "xl/workbook.xml", "xl/_rels/workbook.xml.rels"} <= member_set):
+                    raise RedactError("XLSX_INVALID XLSX 表格结构无效。")
+                workbook = read_ooxml(package.read("xl/workbook.xml"), code="XLSX_XML", label="XLSX")
+                self.parts["xl/workbook.xml"] = [workbook, False]
+                relationships = xlsx_xml(package, "xl/_rels/workbook.xml.rels")
+                internal = {rel.attrib["Id"]: rel for rel in relationships if rel.get("TargetMode") != "External"}
+                shared_target = next((rel.attrib["Target"] for rel in internal.values()
+                                      if rel.get("Type", "").endswith("/sharedStrings")), None)
+                shared_member = package_member(shared_target) if shared_target else "xl/sharedStrings.xml"
+                if shared_target or shared_member in member_set:
+                    self.shared_member = shared_member
+                    self.parts[shared_member] = [read_ooxml(package.read(shared_member),
+                                                            code="XLSX_XML", label="XLSX"), False]
+                for sheet in xlsx_dom_elements(workbook, "sheet"):
+                    relation = internal[xlsx_rel_id(sheet)]
+                    if relation.attrib["Type"].endswith("/worksheet"):
+                        member = package_member(relation.attrib["Target"])
+                        if member not in self.parts:
+                            self.parts[member] = [read_ooxml(package.read(member),
+                                                             code="XLSX_XML", label="XLSX"), False]
+                            self.worksheets.append(member)
+                        rels_member = xlsx_rels_path(member)
+                        if rels_member in member_set:
+                            sheet_rels = xlsx_xml(package, rels_member)
+                            base = posixpath.dirname(member)
+                            for rel in sheet_rels:
+                                if rel.get("TargetMode") == "External":
+                                    continue
+                                rel_type = rel.get("Type", "")
+                                if rel_type.endswith("/comments"):
+                                    target = package_member(rel.attrib["Target"], base=base)
+                                    if target not in self.parts:
+                                        self.parts[target] = [read_ooxml(package.read(target),
+                                                                         code="XLSX_XML", label="XLSX"), False]
+                                        self.comments.append(target)
+                                elif rel_type.endswith("/threadedComment"):
+                                    target = package_member(rel.attrib["Target"], base=base)
+                                    if target not in self.parts:
+                                        self.parts[target] = [read_ooxml(package.read(target),
+                                                                         code="XLSX_XML", label="XLSX"), False]
+                                        self.threaded_comments.append(target)
+        except RedactError:
+            raise
+        except (zipfile.BadZipFile, ElementTree.ParseError, KeyError, ValueError, IndexError):
+            raise RedactError("XLSX_INVALID XLSX 表格结构无效。") from None
+
+    def restore(self, mapping, usage):
+        unmatched = 0
+        workbook, wb_changed = self.parts["xl/workbook.xml"]
+        sheet_names = []
+        sheet_name_changed = False
+        for sheet in xlsx_dom_elements(workbook, "sheet"):
+            name = sheet.getAttribute("name")
+            edits = list(restore_edits(name, mapping, usage))
+            if edits:
+                restored = apply_spans(name, edits)
+                if not restored.strip() or len(restored) > 31 or XLSX_SHEET_INVALID.search(restored):
+                    raise RedactError("XLSX_SHEET_NAME 工作表名称还原后无效。")
+                sheet.setAttribute("name", restored)
+                wb_changed = True
+                sheet_name_changed = True
+                name = restored
+            sheet_names.append(name.casefold())
+            unmatched += remaining_tokens(name)
+        if sheet_name_changed and len(sheet_names) != len(set(sheet_names)):
+            raise RedactError("XLSX_SHEET_NAME 工作表名称还原后重复。")
+        for defined in xlsx_dom_elements(workbook, "definedName"):
+            changed, text = restore_dom_element(defined, mapping, usage)
+            wb_changed = wb_changed or changed
+            unmatched += remaining_tokens(text)
+        self.parts["xl/workbook.xml"][1] = wb_changed
+
+        if self.shared_member is not None:
+            shared_xml, shared_changed = self.parts[self.shared_member]
+            for item in xlsx_dom_elements(shared_xml, "si"):
+                changed, text = restore_dom_nodes(xlsx_rich_text_nodes(item), mapping, usage)
+                shared_changed = shared_changed or changed
+                unmatched += remaining_tokens(text)
+            self.parts[self.shared_member][1] = shared_changed
+
+        for member in self.worksheets:
+            sheet_xml, sheet_changed = self.parts[member]
+            for cell in xlsx_dom_elements(sheet_xml, "c"):
+                kind = cell.getAttribute("t")
+                if kind == "inlineStr":
+                    inline_node = next(xlsx_dom_children(cell, "is"), None)
+                    if inline_node is not None:
+                        changed, text = restore_dom_nodes(xlsx_rich_text_nodes(inline_node), mapping, usage)
+                        sheet_changed = sheet_changed or changed
+                        unmatched += remaining_tokens(text)
+                formula = next(xlsx_dom_children(cell, "f"), None)
+                if formula is not None:
+                    changed, text = restore_dom_element(formula, mapping, usage)
+                    sheet_changed = sheet_changed or changed
+                    unmatched += remaining_tokens(text)
+                if kind == "str":
+                    value_node = next(xlsx_dom_children(cell, "v"), None)
+                    if value_node is not None:
+                        changed, text = restore_dom_element(value_node, mapping, usage)
+                        sheet_changed = sheet_changed or changed
+                        unmatched += remaining_tokens(text)
+            for header_footer in xlsx_dom_elements(sheet_xml, "headerFooter"):
+                for child in xlsx_dom_children(header_footer):
+                    if child.localName in XLSX_HEADER_FOOTER_TAGS:
+                        changed, text = restore_dom_element(child, mapping, usage)
+                        sheet_changed = sheet_changed or changed
+                        unmatched += remaining_tokens(text)
+            self.parts[member][1] = sheet_changed
+
+        for member in self.comments:
+            comment_xml, comment_changed = self.parts[member]
+            for comment in xlsx_dom_elements(comment_xml, "comment"):
+                text_node = next(xlsx_dom_children(comment, "text"), None)
+                if text_node is not None:
+                    changed, text = restore_dom_nodes(xlsx_rich_text_nodes(text_node), mapping, usage)
+                    comment_changed = comment_changed or changed
+                    unmatched += remaining_tokens(text)
+            self.parts[member][1] = comment_changed
+
+        for member in self.threaded_comments:
+            threaded_xml, threaded_changed = self.parts[member]
+            for node in threaded_xml.getElementsByTagName("*"):
+                if node.localName == "text":
+                    changed, text = restore_dom_element(node, mapping, usage)
+                    threaded_changed = threaded_changed or changed
+                    unmatched += remaining_tokens(text)
+            self.parts[member][1] = threaded_changed
+
+        return unmatched
+
+    def write(self, output):
+        with zipfile.ZipFile(self.path) as source, zipfile.ZipFile(output, "w") as target:
+            target.comment = source.comment
+            for item in source.infolist():
+                data = source.read(item)
+                if item.filename in self.parts:
+                    xml, changed = self.parts[item.filename]
+                    if changed:
+                        data = xml.toxml(encoding="utf-8")
+                target.writestr(item, data)
+        with zipfile.ZipFile(output) as package:
+            if package.testzip() is not None:
+                raise RedactError("XLSX_VERIFY XLSX ZIP 完整性校验失败。")
+            for item in package.namelist():
+                if item.lower().endswith((".xml", ".rels")):
+                    ElementTree.fromstring(package.read(item),
+                                           parser=ElementTree.XMLParser(target=SafeTreeBuilder("XLSX_XML", "XLSX")))
 
 
 def scan_sheet(name, rows, sample_rows, names):
@@ -1144,8 +1423,26 @@ def read_plain(path):
     return data.decode("utf-8-sig"), bom
 
 
-def write_plain(path, value, bom=False):
-    path.write_bytes(value.encode("utf-8-sig" if bom else "utf-8"))
+def read_csv_text(path):
+    data = path.read_bytes()
+    if data.startswith(b"\xef\xbb\xbf"):
+        try:
+            return data.decode("utf-8-sig"), "utf-8-sig"
+        except UnicodeDecodeError:
+            raise RedactError("CSV_ENCODING CSV 编码须为 UTF-8 或 GB18030。") from None
+    for encoding in ("utf-8", "gb18030"):
+        try:
+            return data.decode(encoding), encoding
+        except UnicodeDecodeError:
+            continue
+    raise RedactError("CSV_ENCODING CSV 编码须为 UTF-8 或 GB18030。")
+
+
+def write_plain(path, value, bom=False, encoding=None):
+    if encoding is not None:
+        path.write_bytes(value.encode(encoding))
+    else:
+        path.write_bytes(value.encode("utf-8-sig" if bom else "utf-8"))
 
 
 def safe_label(value, sensitive=()):
@@ -1194,6 +1491,13 @@ def file_type(path):
     suffix = path.suffix.lower()
     if suffix not in TEXT_TYPES | {".docx"}:
         raise RedactError("INPUT_FORMAT 支持的输入格式为 .md、.txt 和 .docx。")
+    return suffix
+
+
+def restore_file_type(path):
+    suffix = path.suffix.lower()
+    if suffix not in RESTORE_TYPES:
+        raise RedactError("INPUT_FORMAT 还原支持 .md、.txt、.csv、.docx 和 .xlsx。")
     return suffix
 
 
@@ -1300,7 +1604,7 @@ def check_unmatched(count, allow_unmatched):
 
 def restore(args, vault):
     source = args.input
-    suffix = file_type(source)
+    suffix = restore_file_type(source)
     if args.template and (suffix != ".md" or file_type(args.template) != ".docx"):
         raise RedactError("TEMPLATE_FORMAT --template 需要 Markdown 输入与 DOCX 原件。")
     kind, identifier, map_file = vault.config(args)
@@ -1308,33 +1612,43 @@ def restore(args, vault):
     with vault.lock():
         mapping = vault.load(map_file)
         fallback = False
-        word = None
+        package = None
+        encoding = None
+        bom = False
         if suffix == ".docx":
-            word = WordDocument(source)
-            for paragraph in word.paragraphs:
+            package = WordDocument(source)
+            for paragraph in package.paragraphs:
                 paragraph.apply(list(restore_edits(paragraph.text(), mapping, usage)))
-            value = "\n\n".join(paragraph.text() for paragraph in word.paragraphs)
-            bom = False
+            value = "\n\n".join(paragraph.text() for paragraph in package.paragraphs)
+            unmatched = remaining_tokens(value)
+        elif suffix == ".xlsx":
+            package = XlsxDocument(source)
+            unmatched = package.restore(mapping, usage)
+            value = ""
+        elif suffix == ".csv":
+            value, encoding = read_csv_text(source)
+            value = restore_text(value, mapping, usage)
+            unmatched = remaining_tokens(value)
         else:
             value, bom = read_plain(source)
             value = restore_text(value, mapping, usage, encode=bool(args.template))
-        unmatched = remaining_tokens(value)
+            unmatched = remaining_tokens(value)
         check_unmatched(unmatched, args.allow_unmatched)
         if args.template:
             try:
                 template = WordDocument(args.template)
                 template.fill(value.replace("\r\n", "\n"))
-                word = template
+                package = template
                 suffix = ".docx"
             except TemplateMismatch:
                 value = clean_markdown(value.replace("\r\n", "\n"))
                 fallback = True
         desired = output_path(args, source, vault, suffix, fallback=fallback)
         with staged_file(desired.parent) as temporary:
-            if word:
-                word.write(temporary)
+            if package:
+                package.write(temporary)
             else:
-                write_plain(temporary, value, bom)
+                write_plain(temporary, value, bom, encoding=encoding)
             sync_file(temporary)
             output = publish(temporary, desired, not args.output or fallback)
         if kind == "session" and not args.keep_session:

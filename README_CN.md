@@ -4,7 +4,7 @@
 
 Veil 在本机将文档或表格预览中的个人信息替换为可还原的占位符，并将映射保存在本地映射库中。Python 命令行和 stdio MCP 服务只使用标准库。可选的 macOS 状态栏应用使用 AppKit 和 SwiftUI。
 
-- 支持 Markdown、纯文本和 Word（.docx）的脱敏与还原。Word 段落锚点可将编辑后的 Markdown 填回原版式，并另存为新文件。
+- 支持 Markdown、纯文本和 Word（.docx）的脱敏与还原；并支持 CSV 与 Excel（.xlsx）的占位符明文还原。Word 段落锚点可将编辑后的 Markdown 填回原版式，XLSX 还原保留原样式、公式与工作表结构，并另存为新文件。
 - 识别半角和全角的中国大陆手机号、身份证号，结合本地规则与 Ollama 中的 HaS 识别人名。
 - 全量扫描 CSV、XLSX 中识别到的姓名列，返回脱敏表头和指定数量的样例，默认五行。
 - 同一任务使用一致的占位符。审计日志记录操作结果和计数。
@@ -50,6 +50,7 @@ veil-redact status
 veil-redact redact notes.md --case demo -o notes.safe.md
 veil-redact table contacts.xlsx --case demo --sample-rows 5
 veil-redact restore notes.safe.md --case demo -o notes.restored.md
+veil-redact restore report.safe.xlsx --case demo -o report.restored.xlsx
 ```
 
 Word 文件可用 `veil-redact redact draft.docx --case demo -o draft.safe.md` 导出带锚点的脱敏 Markdown。编辑时保留锚点，再用 `veil-redact restore draft.safe.md --case demo --template draft.docx -o draft.restored.docx` 还原为新文档。会话、查看映射和清理命令见 `veil-redact --help`。本地 `inspect` 会显示明文映射，请在私有终端中使用。
@@ -74,7 +75,7 @@ Word 文件可用 `veil-redact redact draft.docx --case demo -o draft.safe.md` �
 
 - `read_redacted(path, case)` 返回脱敏文本，DOCX 返回带锚点的 Markdown。
 - `inspect_table_redacted(path, case, sample_rows=5)` 在本机登记全量姓名列并返回脱敏预览。
-- `write_restored(output_path, content, case, template_path=…)` 将还原内容写入新文本文件，也可借助模板将带锚点的 Markdown 还原为新 DOCX。
+- `write_restored(output_path, case, content=…, template_path=…)` 将还原内容写入新 `.md` / `.txt` / `.csv` 文件；传入 `.docx` 模板可将带锚点的 Markdown 还原为新 DOCX；传入带占位符的 `.xlsx` 作为 `template_path`（无需 `content`）可在保留样式和公式的前提下直接还原为新 XLSX。
 
 相关操作使用同一任务代号，代号请勿包含个人信息。用 `VEIL_HOME` 更改默认映射库 `~/.local/state/veil`，用 `VEIL_PROTECTED_DIRS` 配置 MCP 禁止写入的目录，多个目录以冒号分隔，路径支持波浪号展开。默认和自定义映射库始终禁止 MCP 读取和写入。用 `OLLAMA_HOST` 可将默认检测地址 `http://127.0.0.1:11434` 改为另一个回环地址。
 

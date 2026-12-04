@@ -4,7 +4,7 @@
 
 Veil replaces supported personal information with reversible placeholders before you share a document or table preview. A local vault keeps the placeholder map. The Python CLI and stdio MCP server use the standard library. The optional menu bar app uses AppKit and SwiftUI.
 
-- Redact Markdown, plain text, and Word (.docx), then restore into a new file. Word paragraph anchors let you apply edited Markdown to the original layout.
+- Redact Markdown, plain text, and Word (.docx), and restore placeholders into new Markdown, plain text, CSV, Word (.docx), or Excel (.xlsx) files. Word paragraph anchors apply edited Markdown to the original layout, and XLSX restoration preserves styles, formulas, and workbook structure.
 - Match full-width and half-width Chinese mobile and ID numbers. Detect names using local rules and Ollama with HaS.
 - Scan recognized name columns across CSV and XLSX files. Return redacted headers and a configurable sample, defaulting to five rows.
 - Reuse placeholders within a case and monitor operations through a local audit log of counts and outcomes.
@@ -50,6 +50,7 @@ From a local checkout, you can also run `bash scripts/install.sh` (or `--with-me
 veil-redact redact notes.md --case demo -o notes.safe.md
 veil-redact table contacts.xlsx --case demo --sample-rows 5
 veil-redact restore notes.safe.md --case demo -o notes.restored.md
+veil-redact restore report.safe.xlsx --case demo -o report.restored.xlsx
 ```
 
 For Word, run `veil-redact redact draft.docx --case demo -o draft.safe.md`, keep the paragraph anchors while editing, and run `veil-redact restore draft.safe.md --case demo --template draft.docx -o draft.restored.docx`. Use `veil-redact --help` for session, inspection, and purge commands. The local `inspect` command displays plaintext mappings. Use it in a private terminal.
@@ -74,7 +75,7 @@ Add a local stdio server in your MCP client. Replace the example paths with your
 
 - `read_redacted(path, case)` returns redacted text. A DOCX returns anchored Markdown.
 - `inspect_table_redacted(path, case, sample_rows=5)` registers the name columns locally and returns a redacted preview.
-- `write_restored(output_path, content, case, template_path=…)` publishes a new text file or restores anchored Markdown into a new DOCX using a template.
+- `write_restored(output_path, case, content=…, template_path=…)` publishes a new `.md`, `.txt`, or `.csv` file from `content`, restores anchored Markdown into a new `.docx` with a Word template, or restores placeholders in an `.xlsx` `template_path` directly into a new `.xlsx` while preserving formatting and formulas.
 
 Use the same non-identifying case ID across related calls. Set `VEIL_HOME` to change the default vault at `~/.local/state/veil`. Set `VEIL_PROTECTED_DIRS` to a colon-separated list of directories whose contents the MCP server must protect from writes. These paths support tilde expansion. The default and configured vaults are always protected from MCP reads and writes. `OLLAMA_HOST` can override the default detection endpoint at `http://127.0.0.1:11434` with another loopback URL.
 
