@@ -107,7 +107,7 @@ enum AuditParser {
         let dates = ISO8601DateFormatter()
         let fractional = ISO8601DateFormatter()
         fractional.formatOptions.insert(.withFractionalSeconds)
-        let formats: Set = [".md", ".txt", ".docx", ".xlsx", ".csv"]
+        let formats: Set = [".md", ".txt", ".docx", ".xlsx", ".csv", ".ofd"]
         return data.split(separator: 0x0A).enumerated().compactMap { index, bytes in
             guard let line = try? decoder.decode(Line.self, from: Data(bytes)),
                   !line.action.isEmpty, !line.status.isEmpty,

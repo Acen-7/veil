@@ -4,7 +4,7 @@
 
 Veil 在本机将文档或表格预览中的个人信息替换为可还原的占位符，并将映射保存在本地映射库中。Python 命令行和 stdio MCP 服务只使用标准库。可选的 macOS 状态栏应用使用 AppKit 和 SwiftUI。
 
-- 支持 Markdown、纯文本和 Word（.docx）的脱敏与还原；并支持 CSV 与 Excel（.xlsx）的占位符明文还原。Word 段落锚点可将编辑后的 Markdown 填回原版式，XLSX 还原保留原样式、公式与工作表结构，并另存为新文件。
+- 支持 Markdown、纯文本、Word（.docx）和 OFD（.ofd，只读正文提取）的脱敏；并支持 Markdown、纯文本、CSV、Word（.docx）与 Excel（.xlsx）的占位符明文还原。Word 段落锚点可将编辑后的 Markdown 填回原版式，XLSX 还原保留原样式、公式与工作表结构，并另存为新文件。
 - 识别半角和全角的中国大陆手机号、身份证号，结合本地规则与 Ollama 中的 HaS 识别人名。
 - 全量扫描 CSV、XLSX 中识别到的姓名列，返回脱敏表头和指定数量的样例，默认五行。
 - 同一任务使用一致的占位符。审计日志记录操作结果和计数。

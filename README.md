@@ -4,7 +4,7 @@
 
 Veil replaces supported personal information with reversible placeholders before you share a document or table preview. A local vault keeps the placeholder map. The Python CLI and stdio MCP server use the standard library. The optional menu bar app uses AppKit and SwiftUI.
 
-- Redact Markdown, plain text, and Word (.docx), and restore placeholders into new Markdown, plain text, CSV, Word (.docx), or Excel (.xlsx) files. Word paragraph anchors apply edited Markdown to the original layout, and XLSX restoration preserves styles, formulas, and workbook structure.
+- Redact Markdown, plain text, Word (.docx), and OFD (.ofd, read-only text extraction), and restore placeholders into new Markdown, plain text, CSV, Word (.docx), or Excel (.xlsx) files. Word paragraph anchors apply edited Markdown to the original layout, and XLSX restoration preserves styles, formulas, and workbook structure.
 - Match full-width and half-width Chinese mobile and ID numbers. Detect names using local rules and Ollama with HaS.
 - Scan recognized name columns across CSV and XLSX files. Return redacted headers and a configurable sample, defaulting to five rows.
 - Reuse placeholders within a case and monitor operations through a local audit log of counts and outcomes.

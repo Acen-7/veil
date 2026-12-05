@@ -22,7 +22,7 @@ import local_redact as redact
 PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 TOOL_SPECS = {
     "read_redacted": (
-        "Read a local Markdown, text or Word file as redacted text. Word includes paragraph anchors.",
+        "Read a local Markdown, text, Word or OFD file as redacted text. Word includes paragraph anchors.",
         {"path": "string", "case": "string"}, {"regex_only": "boolean"},
     ),
     "inspect_table_redacted": (

@@ -36,6 +36,7 @@ DEFAULT_HOST = "http://127.0.0.1:11434"
 DEFAULT_VAULT = "~/.local/state/veil"
 OLLAMA_HELP = "请在本机运行 ollama serve，并确认所选模型已安装。"
 TEXT_TYPES = {".md", ".txt"}
+READ_DOC_TYPES = TEXT_TYPES | {".docx", ".ofd"}
 TABLE_TYPES = {".csv", ".xlsx"}
 RESTORE_TEXT_TYPES = TEXT_TYPES | {".csv"}
 RESTORE_TYPES = RESTORE_TEXT_TYPES | {".docx", ".xlsx"}
@@ -414,7 +415,7 @@ def audit_log(channel, action, case, path, started, result=None, error=None, vau
     suffix = ""
     if isinstance(path, (Path, str)) and "\0" not in str(path):
         candidate = Path(path).suffix.lower()
-        if candidate in TEXT_TYPES | TABLE_TYPES | {".docx"}:
+        if candidate in READ_DOC_TYPES | TABLE_TYPES:
             suffix = candidate
 
     code = ""
@@ -1423,6 +1424,114 @@ def read_plain(path):
     return data.decode("utf-8-sig"), bom
 
 
+def _local_tag(tag):
+    return tag.rsplit("}", 1)[-1]
+
+
+def _ofd_xml(package, name):
+    return ElementTree.fromstring(
+        package.read(name),
+        parser=ElementTree.XMLParser(target=SafeTreeBuilder("OFD_XML", "OFD")),
+    )
+
+
+def _ofd_member(names, by_lower, base_dir, ref):
+    if not isinstance(ref, str):
+        return None
+    cleaned = ref.strip().replace("\\", "/")
+    if not cleaned or ".." in cleaned.split("/"):
+        return None
+    candidates = []
+    if cleaned.startswith("/"):
+        candidates.append(cleaned.lstrip("/"))
+    else:
+        if base_dir:
+            candidates.append(posixpath.join(base_dir, cleaned))
+        candidates.append(cleaned)
+    for raw in candidates:
+        normalized = posixpath.normpath(raw).lstrip("/")
+        if normalized in ("", ".") or normalized == ".." or normalized.startswith("../"):
+            continue
+        if normalized in names:
+            return normalized
+        matched = by_lower.get(normalized.lower())
+        if matched is not None:
+            return matched
+    return None
+
+
+def _ofd_page_members(package):
+    all_names = package.namelist()
+    names = set(all_names)
+    by_lower = {name.lower(): name for name in all_names}
+    pages = []
+    seen = set()
+
+    ofd_root = by_lower.get("ofd.xml")
+    if ofd_root is not None:
+        root = _ofd_xml(package, ofd_root)
+        doc_roots = [
+            (node.text or "").strip()
+            for node in root.iter()
+            if _local_tag(node.tag) == "DocRoot" and (node.text or "").strip()
+        ]
+        for ref in doc_roots:
+            doc_member = _ofd_member(names, by_lower, "", ref)
+            if doc_member is None:
+                continue
+            doc_dir = posixpath.dirname(doc_member)
+            doc_xml = _ofd_xml(package, doc_member)
+            for node in doc_xml.iter():
+                if _local_tag(node.tag) != "Page":
+                    continue
+                base_loc = node.attrib.get("BaseLoc", "")
+                page_member = _ofd_member(names, by_lower, doc_dir, base_loc)
+                if page_member is not None and page_member not in seen:
+                    seen.add(page_member)
+                    pages.append(page_member)
+
+    if not pages:
+        pattern = re.compile(r"^(?:(.*)/)?pages/page_([0-9]+)/content\.xml$", re.IGNORECASE)
+        matched = []
+        for name in all_names:
+            hit = pattern.match(name)
+            if hit:
+                matched.append(((hit.group(1) or "").lower(), int(hit.group(2)), name))
+        matched.sort(key=lambda item: (item[0], item[1], item[2]))
+        pages = [item[2] for item in matched]
+
+    return pages
+
+
+def read_ofd(path):
+    try:
+        with zipfile.ZipFile(path) as package:
+            pages = _ofd_page_members(package)
+            if not pages:
+                raise RedactError("OFD_INVALID OFD 无法读取或不含有效页面。")
+            sections = []
+            for index, member in enumerate(pages, start=1):
+                root = _ofd_xml(package, member)
+                lines = []
+                for node in root.iter():
+                    if _local_tag(node.tag) != "TextObject":
+                        continue
+                    text = "".join(
+                        child.text or ""
+                        for child in node.iter()
+                        if _local_tag(child.tag) == "TextCode"
+                    )
+                    if text.strip():
+                        lines.append(text)
+                body = "\n".join(lines)
+                sections.append(f"## Page {index}\n\n{body}" if body else f"## Page {index}")
+            return "\n\n".join(sections)
+    except RedactError:
+        raise
+    except (zipfile.BadZipFile, ElementTree.ParseError, KeyError, ValueError, UnicodeDecodeError):
+        raise RedactError("OFD_INVALID OFD 无法读取或不含有效页面。") from None
+
+
 def read_csv_text(path):
     data = path.read_bytes()
     if data.startswith(b"\xef\xbb\xbf"):
@@ -1489,8 +1598,8 @@ def publish(temporary, desired, allow_numbered):
 
 def file_type(path):
     suffix = path.suffix.lower()
-    if suffix not in TEXT_TYPES | {".docx"}:
-        raise RedactError("INPUT_FORMAT 支持的输入格式为 .md、.txt 和 .docx。")
+    if suffix not in READ_DOC_TYPES:
+        raise RedactError("INPUT_FORMAT 支持的输入格式为 .md、.txt、.docx 和 .ofd。")
     return suffix
 
 
@@ -1527,9 +1636,13 @@ class RedactedDocument:
 
 @contextmanager
 def redact_document(args, vault, use_known_names=False):
-    word = WordDocument(args.input) if file_type(args.input) == ".docx" else None
+    suffix = file_type(args.input)
+    word = WordDocument(args.input) if suffix == ".docx" else None
     if word:
         value = "\n\n".join(paragraph.text() for paragraph in word.paragraphs)
+        bom = False
+    elif suffix == ".ofd":
+        value = read_ofd(args.input)
         bom = False
     else:
         value, bom = read_plain(args.input)
@@ -1572,7 +1685,7 @@ def redact(args, vault):
     suffix = file_type(source)
     if args.keep_docx and suffix != ".docx":
         raise RedactError("INPUT_FORMAT --keep-docx 需要 DOCX 输入。")
-    ending = ".md" if suffix == ".docx" and not args.keep_docx else suffix
+    ending = ".md" if (suffix == ".docx" and not args.keep_docx) or suffix == ".ofd" else suffix
     desired = output_path(args, source, vault, ending)
     if args.output and os.path.lexists(desired):
         raise RedactError("OUTPUT_EXISTS 指定输出已存在。")

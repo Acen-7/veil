@@ -638,6 +638,118 @@ class RedactionUpgradeTests(unittest.TestCase):
         self.assertIn(("write_restored", ".xlsx", "ok"), formats)
         self.assertIn(("write_restored", ".xlsx", "blocked"), formats)
 
+    def test_ofd_cli_and_mcp_redaction_and_guards(self):
+        def page_xml(blocks):
+            objs = []
+            for idx, codes in enumerate(blocks, start=1):
+                parts = "".join(f"<ofd:TextCode>{code}</ofd:TextCode>" for code in codes)
+                objs.append(f'<ofd:TextObject ID="{idx}">{parts}</ofd:TextObject>')
+            return (
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<ofd:Page xmlns:ofd="http://www.ofdspec.org/2016">'
+                f"<ofd:Content><ofd:Layer>{''.join(objs)}</ofd:Layer></ofd:Content>"
+                "</ofd:Page>"
+            )
+
+        # Standard OFD with OFD.xml + Document.xml defining custom page order (Page_2 before Page_1).
+        standard_ofd = self.root / "notice.ofd"
+        with zipfile.ZipFile(standard_ofd, "w") as zout:
+            zout.writestr(
+                "OFD.xml",
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<ofd:OFD xmlns:ofd="http://www.ofdspec.org/2016">'
+                "<ofd:DocBody><ofd:DocRoot>Doc_0/Document.xml</ofd:DocRoot></ofd:DocBody>"
+                "</ofd:OFD>",
+            )
+            zout.writestr(
+                "Doc_0/Document.xml",
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<ofd:Document xmlns:ofd="http://www.ofdspec.org/2016">'
+                "<ofd:Pages>"
+                '<ofd:Page ID="1" BaseLoc="Pages/Page_2/Content.xml"/>'
+                '<ofd:Page ID="2" BaseLoc="Pages/Page_1/Content.xml"/>'
+                '<ofd:Page ID="3" BaseLoc="../escape.xml"/>'
+                "</ofd:Pages>"
+                "</ofd:Document>",
+            )
+            zout.writestr("Doc_0/Pages/Page_2/Content.xml",
+                          page_xml([["姓名：", NAME], [f"手机 {PHONE}"]]))
+            zout.writestr("Doc_0/Pages/Page_1/Content.xml",
+                          page_xml([[f"身份证号 {ID18}"]]))
+            zout.writestr("escape.xml", page_xml([["SHOULD_NOT_BE_READ"]]))
+
+        # Simplified fallback OFD without OFD.xml (natural numeric page ordering: Page_2 before Page_10).
+        fallback_ofd = self.root / "simple.ofd"
+        with zipfile.ZipFile(fallback_ofd, "w") as zout:
+            zout.writestr("Doc_0/Pages/Page_10/Content.xml", page_xml([[f"联系人：{OTHER}"]]))
+            zout.writestr("Doc_0/Pages/Page_2/Content.xml", page_xml([["首页摘要"]]))
+
+        # CLI redact exports .safe.md by default and keeps the source .ofd untouched; restore recovers plaintext .md.
+        safe_md = self.root / "notice.safe.md"
+        restored_md = self.root / "notice.restored.md"
+        self.cli("redact", standard_ofd, "--case", "ofd-cli", "--regex-only")
+        self.assertTrue(safe_md.exists())
+        safe_text = safe_md.read_text(encoding="utf-8")
+        self.assertIn("## Page 1", safe_text)
+        self.assertIn("## Page 2", safe_text)
+        self.assertLess(safe_text.index("<<PHONE_01>>"), safe_text.index("<<ID_01>>"))
+        self.assertNotIn("SHOULD_NOT_BE_READ", safe_text)
+        for secret in (NAME, PHONE, ID18):
+            self.assertNotIn(secret, safe_text)
+
+        self.cli("restore", safe_md, "--case", "ofd-cli", "-o", restored_md)
+        restored_text = restored_md.read_text(encoding="utf-8")
+        self.assertIn(NAME, restored_text)
+        self.assertIn(PHONE, restored_text)
+        self.assertIn(ID18, restored_text)
+
+        # MCP read_redacted handles both standard and fallback OFD files.
+        client = MCPProcess(self, self.env)
+        reply = client.call("read_redacted", path=str(standard_ofd), case="ofd-mcp", regex_only=True)
+        self.assertIn("## Page 1", reply["content"])
+        self.assertIn("<<NAME_01>>", reply["content"])
+        self.assertIn("<<PHONE_01>>", reply["content"])
+        self.assertIn("<<ID_01>>", reply["content"])
+        self.assertNotIn("SHOULD_NOT_BE_READ", reply["content"])
+        for secret in (NAME, PHONE, ID18):
+            self.assertNotIn(secret, reply["content"])
+
+        fallback_reply = client.call("read_redacted", path=str(fallback_ofd), case="ofd-mcp", regex_only=True)
+        self.assertLess(fallback_reply["content"].index("首页摘要"),
+                        fallback_reply["content"].index("<<NAME_02>>"))
+        self.assertNotIn(OTHER, fallback_reply["content"])
+
+        # Guardrails: corrupt zip, empty zip without pages, and DOCTYPE XXE rejection.
+        corrupt_ofd = self.root / "corrupt.ofd"
+        corrupt_ofd.write_bytes(b"not-a-zip")
+        client.call("read_redacted", path=str(corrupt_ofd), case="ofd-mcp", regex_only=True,
+                    expect_error="OFD_INVALID")
+
+        empty_ofd = self.root / "empty.ofd"
+        with zipfile.ZipFile(empty_ofd, "w") as zout:
+            zout.writestr("README.txt", "no pages here")
+        client.call("read_redacted", path=str(empty_ofd), case="ofd-mcp", regex_only=True,
+                    expect_error="OFD_INVALID")
+
+        xxe_ofd = self.root / "xxe.ofd"
+        with zipfile.ZipFile(xxe_ofd, "w") as zout:
+            zout.writestr(
+                "Doc_0/Pages/Page_0/Content.xml",
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<!DOCTYPE Page [<!ENTITY xxe "secret">]>'
+                '<ofd:Page xmlns:ofd="http://www.ofdspec.org/2016">'
+                "<ofd:Content><ofd:Layer><ofd:TextObject><ofd:TextCode>hi</ofd:TextCode></ofd:TextObject></ofd:Layer></ofd:Content>"
+                "</ofd:Page>",
+            )
+        client.call("read_redacted", path=str(xxe_ofd), case="ofd-mcp", regex_only=True,
+                    expect_error="OFD_XML")
+
+        entries = audit_entries(self, self.vault, *SECRETS)
+        formats = {(entry["channel"], entry["action"], entry["format"], entry["status"]) for entry in entries}
+        self.assertIn(("cli", "redact", ".ofd", "ok"), formats)
+        self.assertIn(("mcp", "read_redacted", ".ofd", "ok"), formats)
+        self.assertIn(("mcp", "read_redacted", ".ofd", "error"), formats)
+
 
 if __name__ == "__main__":
     unittest.main()
