@@ -142,9 +142,8 @@ final class DashboardModel: ObservableObject {
     private lazy var tailer = AuditTailer(root: root)
     private let probe = OllamaProbe()
     private lazy var watcher = AuditWatcher(root: root) { [weak self] in self?.handleAuditFileChange() }
-    private var badge = BadgeAccumulator()
+    private var badge = BadgeAccumulator(comboWindow: 3.2)
     private var timer: Timer?
-    private var badgeTickTimer: Timer?
     private var badgeHideTimer: Timer?
     private var networkTask: Task<Void, Never>?
     private var auditTask: Task<Void, Never>?
@@ -249,40 +248,10 @@ final class DashboardModel: ObservableObject {
         let changed = badge.record(events, at: now)
         if changed {
             onBadgeChange?(badge.current)
-            scheduleBadgeTimers()
+            scheduleBadgeHide()
         } else if expired {
             onBadgeChange?(nil)
             cancelBadgeTimers()
-        }
-    }
-
-    private func scheduleBadgeTimers() {
-        badgeHideTimer?.invalidate()
-        badgeHideTimer = nil
-
-        if badge.isAnimating {
-            if badgeTickTimer == nil {
-                let tick = Timer(timeInterval: 0.042, repeats: true) { [weak self] _ in
-                    Task { @MainActor in self?.stepBadge() }
-                }
-                RunLoop.main.add(tick, forMode: .common)
-                badgeTickTimer = tick
-            }
-        } else {
-            badgeTickTimer?.invalidate()
-            badgeTickTimer = nil
-            scheduleBadgeHide()
-        }
-    }
-
-    private func stepBadge() {
-        if badge.stepDisplay() {
-            onBadgeChange?(badge.current)
-        }
-        if !badge.isAnimating {
-            badgeTickTimer?.invalidate()
-            badgeTickTimer = nil
-            scheduleBadgeHide()
         }
     }
 
@@ -311,8 +280,6 @@ final class DashboardModel: ObservableObject {
     }
 
     private func cancelBadgeTimers() {
-        badgeTickTimer?.invalidate()
-        badgeTickTimer = nil
         badgeHideTimer?.invalidate()
         badgeHideTimer = nil
     }

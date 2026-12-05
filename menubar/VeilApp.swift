@@ -2,7 +2,10 @@ import AppKit
 import QuartzCore
 import SwiftUI
 
-private final class ShieldBackdropView: NSView {
+@MainActor
+private let menuBarSymbolConfig = NSImage.SymbolConfiguration(pointSize: 15, weight: .regular)
+
+private final class ShieldOutlineBackdropView: NSView {
     override var isFlipped: Bool { true }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
@@ -13,14 +16,19 @@ private final class ShieldBackdropView: NSView {
 
     required init?(coder: NSCoder) { nil }
 
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        let sizeConfig = NSImage.SymbolConfiguration(pointSize: 16, weight: .regular)
-        let fillColor = NSColor.white.withAlphaComponent(isDark ? 0.96 : 1.0)
-        let fillConfig = sizeConfig.applying(.init(paletteColors: [fillColor]))
+        let ink = isDark ? NSColor.white : NSColor.black
+        let fillColor = ink.withAlphaComponent(isDark ? 0.12 : 0.09)
+        let strokeColor = ink.withAlphaComponent(isDark ? 0.94 : 0.86)
 
         if let fillImage = NSImage(systemSymbolName: "shield.fill", accessibilityDescription: nil)?
-            .withSymbolConfiguration(fillConfig) {
+            .withSymbolConfiguration(menuBarSymbolConfig.applying(.init(paletteColors: [fillColor]))) {
             fillImage.isTemplate = false
             let size = fillImage.size
             let rect = NSRect(
@@ -30,74 +38,20 @@ private final class ShieldBackdropView: NSView {
                 height: size.height
             )
             fillImage.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1.0, respectFlipped: true, hints: nil)
-
-            if !isDark {
-                let strokeConfig = sizeConfig.applying(.init(paletteColors: [NSColor.black.withAlphaComponent(0.75)]))
-                if let outline = NSImage(systemSymbolName: "shield", accessibilityDescription: nil)?
-                    .withSymbolConfiguration(strokeConfig) {
-                    outline.isTemplate = false
-                    outline.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1.0, respectFlipped: true, hints: nil)
-                }
-            }
         }
-    }
-}
 
-private final class ShieldDigitView: NSView {
-    private var text = ""
-    private var color: NSColor = .systemBlue
-
-    override var isFlipped: Bool { true }
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
-
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        wantsLayer = true
-    }
-
-    required init?(coder: NSCoder) { nil }
-
-    func configure(text: String, color: NSColor) {
-        self.text = text
-        self.color = color
-        needsDisplay = true
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        guard !text.isEmpty else { return }
-        let fontSize: CGFloat
-        let kern: CGFloat
-        let weight: NSFont.Weight
-        switch text.count {
-        case 1:
-            fontSize = 9.5
-            kern = 0
-            weight = .heavy
-        case 2:
-            fontSize = 7.4
-            kern = -0.35
-            weight = .heavy
-        default:
-            fontSize = 5.8
-            kern = -0.45
-            weight = .bold
+        if let outlineImage = NSImage(systemSymbolName: "shield", accessibilityDescription: nil)?
+            .withSymbolConfiguration(menuBarSymbolConfig.applying(.init(paletteColors: [strokeColor]))) {
+            outlineImage.isTemplate = false
+            let size = outlineImage.size
+            let rect = NSRect(
+                x: (bounds.width - size.width) / 2,
+                y: (bounds.height - size.height) / 2,
+                width: size.width,
+                height: size.height
+            )
+            outlineImage.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1.0, respectFlipped: true, hints: nil)
         }
-        let font = NSFont.monospacedDigitSystemFont(ofSize: fontSize, weight: weight)
-        var attributes: [NSAttributedString.Key: Any] = [
-            .font: font,
-            .foregroundColor: color,
-        ]
-        if kern != 0 {
-            attributes[.kern] = kern
-        }
-        let attributed = NSAttributedString(string: text, attributes: attributes)
-        let size = attributed.size()
-        // Optical center sits slightly above geometric center because the shield tapers downward.
-        let drawPoint = NSPoint(
-            x: (bounds.width - size.width) / 2,
-            y: (bounds.height - size.height) / 2 - 0.6
-        )
-        attributed.draw(at: drawPoint)
     }
 }
 
@@ -106,42 +60,14 @@ private final class FlippedPassthroughView: NSView {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
 
-private final class StatusDotView: NSView {
-    var color: NSColor? {
-        didSet { needsDisplay = true }
-    }
-
-    override var isFlipped: Bool { true }
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
-
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        autoresizingMask = [.width, .height]
-    }
-
-    required init?(coder: NSCoder) { nil }
-
-    override func draw(_ dirtyRect: NSRect) {
-        guard let color else { return }
-        // Position relative to the centered shield so it stays in the top-right corner at any menu bar height.
-        let dotRect = NSRect(x: bounds.midX + 5.0, y: bounds.midY - 8.0, width: 4, height: 4)
-        color.setFill()
-        NSBezierPath(ovalIn: dotRect).fill()
-    }
-}
-
 @MainActor
-private final class ShieldCounterView: NSView {
-    private let backdropView = ShieldBackdropView(frame: .zero)
-    private let digitContainer = FlippedPassthroughView(frame: .zero)
-    private let shieldMaskLayer = CALayer()
-    private let activeDigitView = ShieldDigitView(frame: .zero)
-    private var ghostViews: [ShieldDigitView] = []
-    private var displayedText = ""
-    private var displayedColor: NSColor = .systemBlue
-    private var lastChangeTime: CFTimeInterval = 0
+private final class ShieldActivityView: NSView {
+    private let backdropView = ShieldOutlineBackdropView(frame: .zero)
+    private let barsView = FlippedPassthroughView(frame: .zero)
+    private let barLayers: [CALayer] = [CALayer(), CALayer(), CALayer()]
+    private let barWidths: [CGFloat] = [6.6, 6.6, 4.6]
+    private var activeKind: BadgeKind?
     private var fadeGeneration = 0
-    private var lastMaskSize: CGSize = .zero
 
     override var isFlipped: Bool { true }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
@@ -156,126 +82,95 @@ private final class ShieldCounterView: NSView {
         backdropView.autoresizingMask = [.width, .height]
         addSubview(backdropView)
 
-        digitContainer.frame = bounds
-        digitContainer.autoresizingMask = [.width, .height]
-        digitContainer.wantsLayer = true
-        digitContainer.layer?.masksToBounds = true
-        digitContainer.layer?.mask = shieldMaskLayer
-        addSubview(digitContainer)
+        barsView.frame = bounds
+        barsView.autoresizingMask = [.width, .height]
+        barsView.wantsLayer = true
+        addSubview(barsView)
 
-        activeDigitView.frame = digitContainer.bounds
-        activeDigitView.autoresizingMask = [.width, .height]
-        digitContainer.addSubview(activeDigitView)
+        for bar in barLayers {
+            bar.anchorPoint = CGPoint(x: 0, y: 0.5)
+            bar.cornerRadius = 0.625
+            bar.allowsEdgeAntialiasing = true
+            barsView.layer?.addSublayer(bar)
+        }
+        applyMonochromeColor()
     }
 
     required init?(coder: NSCoder) { nil }
 
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyMonochromeColor()
+        backdropView.needsDisplay = true
+    }
+
     override func layout() {
         super.layout()
-        updateShieldMask()
+        backdropView.frame = bounds
+        barsView.frame = bounds
+        layoutBars()
     }
 
-    private func updateShieldMask() {
-        let size = digitContainer.bounds.size
-        guard size.width > 0, size.height > 0, size != lastMaskSize else { return }
-        lastMaskSize = size
+    private func applyMonochromeColor() {
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let ink = (isDark ? NSColor.white.withAlphaComponent(0.94) : NSColor.black.withAlphaComponent(0.86)).cgColor
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for bar in barLayers {
+            bar.backgroundColor = ink
+        }
+        CATransaction.commit()
+    }
+
+    private func layoutBars() {
         let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
-        let config = NSImage.SymbolConfiguration(pointSize: 16, weight: .regular)
-            .applying(.init(paletteColors: [.white]))
-        guard let symbol = NSImage(systemSymbolName: "shield.fill", accessibilityDescription: nil)?
-            .withSymbolConfiguration(config) else { return }
-        symbol.isTemplate = false
+        let barHeight: CGFloat = 1.25
+        let spacing: CGFloat = 2.45
+        let leftX = bounds.midX - 3.3
+        // Optical center sits slightly above geometric center because the shield tapers downward.
+        let centerY = bounds.midY - 0.5
 
-        let maskImage = NSImage(size: size, flipped: false) { rect in
-            let s = symbol.size
-            let drawRect = NSRect(
-                x: (rect.width - s.width) / 2,
-                y: (rect.height - s.height) / 2,
-                width: s.width,
-                height: s.height
-            )
-            symbol.draw(in: drawRect, from: .zero, operation: .sourceOver, fraction: 1.0, respectFlipped: true, hints: nil)
-            return true
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for (index, bar) in barLayers.enumerated() {
+            let offsetY = CGFloat(index - 1) * spacing
+            bar.contentsScale = scale
+            bar.bounds = CGRect(x: 0, y: 0, width: barWidths[index], height: barHeight)
+            bar.position = CGPoint(x: leftX, y: centerY + offsetY)
         }
-        var proposed = NSRect(origin: .zero, size: size)
-        shieldMaskLayer.frame = CGRect(origin: .zero, size: size)
-        shieldMaskLayer.contentsScale = scale
-        shieldMaskLayer.contents = maskImage.cgImage(forProposedRect: &proposed, context: nil, hints: nil)
+        CATransaction.commit()
     }
 
-    func show(text: String, color: NSColor, animatedFromHidden: Bool) {
-        updateShieldMask()
+    func show(kind: BadgeKind) {
+        let wasHidden = isHidden
+        let kindChanged = activeKind != kind
         fadeGeneration += 1
-        let now = CACurrentMediaTime()
-        let dt = now - lastChangeTime
-        let wasVisible = !isHidden && !animatedFromHidden && !displayedText.isEmpty
+        activeKind = kind
 
-        backdropView.layer?.removeAllAnimations()
-        activeDigitView.layer?.removeAllAnimations()
+        layoutBars()
+        applyMonochromeColor()
+
+        layer?.removeAnimation(forKey: "veil.activity.fadeOut")
         isHidden = false
-        backdropView.layer?.opacity = 1
-        activeDigitView.layer?.opacity = 1
-        activeDigitView.layer?.transform = CATransform3DIdentity
+        layer?.opacity = 1
 
-        if !wasVisible {
-            clearGhosts()
-            displayedText = text
-            displayedColor = color
-            activeDigitView.configure(text: text, color: color)
-
-            let backdropFade = CABasicAnimation(keyPath: "opacity")
-            backdropFade.fromValue = 0.2
-            backdropFade.toValue = 1
-            backdropFade.duration = 0.16
-            backdropFade.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            backdropView.layer?.add(backdropFade, forKey: "veil.shield.fadeIn")
-
-            let digitFade = CABasicAnimation(keyPath: "opacity")
-            digitFade.fromValue = 0
-            digitFade.toValue = 1
-            digitFade.duration = 0.20
-            digitFade.timingFunction = CAMediaTimingFunction(name: .easeOut)
-
-            let digitRise = CABasicAnimation(keyPath: "transform")
-            digitRise.fromValue = CATransform3DMakeTranslation(0, 2.2, 0)
-            digitRise.toValue = CATransform3DIdentity
-            digitRise.duration = 0.20
-            digitRise.timingFunction = CAMediaTimingFunction(name: .easeOut)
-
-            activeDigitView.layer?.add(digitFade, forKey: "veil.digit.fadeIn")
-            activeDigitView.layer?.add(digitRise, forKey: "veil.digit.riseIn")
-            lastChangeTime = now
-            return
+        if wasHidden {
+            let fadeIn = CABasicAnimation(keyPath: "opacity")
+            fadeIn.fromValue = 0
+            fadeIn.toValue = 1
+            fadeIn.duration = 0.18
+            fadeIn.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            layer?.add(fadeIn, forKey: "veil.activity.fadeIn")
         }
 
-        if text != displayedText || color != displayedColor {
-            let isFast = dt < 0.28
-            spawnGhost(text: displayedText, color: displayedColor, fast: isFast)
-            displayedText = text
-            displayedColor = color
-            activeDigitView.configure(text: text, color: color)
-
-            let duration: CFTimeInterval = isFast ? 0.085 : 0.16
-            let enterFade = CABasicAnimation(keyPath: "opacity")
-            enterFade.fromValue = isFast ? 0.42 : 0.1
-            enterFade.toValue = 1
-            enterFade.duration = duration
-            enterFade.timingFunction = CAMediaTimingFunction(name: .easeOut)
-
-            let enterSlide = CABasicAnimation(keyPath: "transform")
-            enterSlide.fromValue = CATransform3DMakeTranslation(0, isFast ? 2.8 : 2.0, 0)
-            enterSlide.toValue = CATransform3DIdentity
-            enterSlide.duration = duration
-            enterSlide.timingFunction = CAMediaTimingFunction(name: .easeOut)
-
-            activeDigitView.layer?.add(enterFade, forKey: "veil.digit.enterFade")
-            activeDigitView.layer?.add(enterSlide, forKey: "veil.digit.enterSlide")
-            lastChangeTime = now
+        if wasHidden || kindChanged {
+            installBarAnimations(for: kind)
         }
     }
 
     func fadeOut(completion: @escaping @MainActor () -> Void) {
         guard !isHidden else {
+            activeKind = nil
             completion()
             return
         }
@@ -286,100 +181,73 @@ private final class ShieldCounterView: NSView {
         CATransaction.setCompletionBlock { [weak self] in
             Task { @MainActor in
                 guard let self, self.fadeGeneration == generation else { return }
+                self.stopBarAnimations()
                 self.isHidden = true
-                self.displayedText = ""
-                self.clearGhosts()
-                self.backdropView.layer?.opacity = 1
-                self.activeDigitView.layer?.opacity = 1
-                self.activeDigitView.layer?.transform = CATransform3DIdentity
+                self.activeKind = nil
+                self.layer?.opacity = 1
                 completion()
             }
         }
 
-        let digitFade = CABasicAnimation(keyPath: "opacity")
-        digitFade.fromValue = activeDigitView.layer?.presentation()?.opacity ?? 1
-        digitFade.toValue = 0
-        digitFade.duration = 0.22
-        digitFade.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-
-        let digitLift = CABasicAnimation(keyPath: "transform")
-        digitLift.fromValue = CATransform3DIdentity
-        digitLift.toValue = CATransform3DMakeTranslation(0, -2.0, 0)
-        digitLift.duration = 0.22
-        digitLift.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-
-        activeDigitView.layer?.opacity = 0
-        activeDigitView.layer?.transform = CATransform3DMakeTranslation(0, -2.0, 0)
-        activeDigitView.layer?.add(digitFade, forKey: "veil.digit.fadeOut")
-        activeDigitView.layer?.add(digitLift, forKey: "veil.digit.liftOut")
-
-        let backdropFade = CABasicAnimation(keyPath: "opacity")
-        backdropFade.fromValue = backdropView.layer?.presentation()?.opacity ?? 1
-        backdropFade.toValue = 0
-        backdropFade.duration = 0.28
-        backdropFade.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-
-        backdropView.layer?.opacity = 0
-        backdropView.layer?.add(backdropFade, forKey: "veil.shield.fadeOut")
-        CATransaction.commit()
-    }
-
-    private func spawnGhost(text: String, color: NSColor, fast: Bool) {
-        guard !text.isEmpty else { return }
-        while ghostViews.count >= 5 {
-            ghostViews.removeFirst().removeFromSuperview()
-        }
-        let ghost = ShieldDigitView(frame: digitContainer.bounds)
-        ghost.autoresizingMask = [.width, .height]
-        ghost.configure(text: text, color: color)
-        digitContainer.addSubview(ghost, positioned: .below, relativeTo: activeDigitView)
-        ghostViews.append(ghost)
-
-        let startOpacity: Float = fast ? 0.56 : 0.38
-        let driftY: CGFloat = fast ? -4.5 : -3.2
-        let duration: CFTimeInterval = fast ? 0.28 : 0.20
-
-        let cx = ghost.bounds.width / 2
-        let cy = ghost.bounds.height / 2
-        var endTransform = CATransform3DIdentity
-        endTransform = CATransform3DTranslate(endTransform, 0, driftY, 0)
-        endTransform = CATransform3DTranslate(endTransform, cx, cy, 0)
-        endTransform = CATransform3DScale(endTransform, 0.88, 0.88, 1)
-        endTransform = CATransform3DTranslate(endTransform, -cx, -cy, 0)
-
-        CATransaction.begin()
-        CATransaction.setCompletionBlock { [weak self, weak ghost] in
-            Task { @MainActor in
-                guard let self, let ghost else { return }
-                ghost.removeFromSuperview()
-                self.ghostViews.removeAll { $0 === ghost }
-            }
-        }
         let fade = CABasicAnimation(keyPath: "opacity")
-        fade.fromValue = startOpacity
+        fade.fromValue = layer?.presentation()?.opacity ?? 1
         fade.toValue = 0
-        fade.duration = duration
-        fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        fade.duration = 0.26
+        fade.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
 
-        let drift = CABasicAnimation(keyPath: "transform")
-        drift.fromValue = CATransform3DIdentity
-        drift.toValue = endTransform
-        drift.duration = duration
-        drift.timingFunction = CAMediaTimingFunction(name: .easeOut)
-
-        ghost.layer?.opacity = 0
-        ghost.layer?.transform = endTransform
-        ghost.layer?.add(fade, forKey: "veil.ghost.fade")
-        ghost.layer?.add(drift, forKey: "veil.ghost.drift")
+        layer?.opacity = 0
+        layer?.add(fade, forKey: "veil.activity.fadeOut")
         CATransaction.commit()
     }
 
-    private func clearGhosts() {
-        for ghost in ghostViews {
-            ghost.layer?.removeAllAnimations()
-            ghost.removeFromSuperview()
+    private func installBarAnimations(for kind: BadgeKind) {
+        let duration: CFTimeInterval = 1.28
+        let stagger: CFTimeInterval = 0.20
+        let now = CACurrentMediaTime()
+        let ease = CAMediaTimingFunction(name: .easeInEaseOut)
+
+        for (index, bar) in barLayers.enumerated() {
+            bar.removeAnimation(forKey: "veil.bar.wave")
+
+            let scaleAnim = CAKeyframeAnimation(keyPath: "transform.scale.x")
+            let opacityAnim = CAKeyframeAnimation(keyPath: "opacity")
+
+            // Redact cascades top-to-bottom (0 -> 1 -> 2); restore cascades bottom-to-top (2 -> 1 -> 0).
+            let orderIndex: Int
+            switch kind {
+            case .redact:
+                orderIndex = index
+                scaleAnim.values = [0.35, 1.0, 1.0, 0.35]
+                scaleAnim.keyTimes = [0.0, 0.45, 0.75, 1.0]
+                scaleAnim.timingFunctions = [ease, ease, ease]
+                opacityAnim.values = [0.26, 0.96, 0.44, 0.26]
+                opacityAnim.keyTimes = [0.0, 0.45, 0.75, 1.0]
+                opacityAnim.timingFunctions = [ease, ease, ease]
+            case .restore:
+                orderIndex = (barLayers.count - 1) - index
+                scaleAnim.values = [1.0, 0.30, 1.0]
+                scaleAnim.keyTimes = [0.0, 0.50, 1.0]
+                scaleAnim.timingFunctions = [ease, ease]
+                opacityAnim.values = [0.95, 0.24, 0.95]
+                opacityAnim.keyTimes = [0.0, 0.50, 1.0]
+                opacityAnim.timingFunctions = [ease, ease]
+            }
+
+            let group = CAAnimationGroup()
+            group.animations = [scaleAnim, opacityAnim]
+            group.duration = duration
+            group.repeatCount = .infinity
+            group.isRemovedOnCompletion = false
+            // Negative phase offsets put the wave immediately in motion from frame 1.
+            group.beginTime = now - CFTimeInterval(barLayers.count - 1 - orderIndex) * stagger
+            bar.add(group, forKey: "veil.bar.wave")
         }
-        ghostViews.removeAll()
+    }
+
+    private func stopBarAnimations() {
+        for bar in barLayers {
+            bar.removeAnimation(forKey: "veil.bar.wave")
+        }
     }
 }
 
@@ -389,8 +257,12 @@ final class Veil: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let model = DashboardModel()
     private let popover = NSPopover()
     private var statusItem: NSStatusItem?
-    private let statusDot = StatusDotView(frame: .zero)
-    private let counterView = ShieldCounterView(frame: .zero)
+    private let activityView = ShieldActivityView(frame: .zero)
+    private let badgePlaceholderImage: NSImage = {
+        let image = NSImage(size: NSSize(width: 22, height: 22))
+        image.isTemplate = false
+        return image
+    }()
     private var currentOllamaState: OllamaState = .checking
     private var currentBadge: BadgeSnapshot?
     private var globalClickMonitor: Any?
@@ -413,11 +285,12 @@ final class Veil: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         item.button?.action = #selector(togglePopover(_:))
         item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
         if let button = item.button {
+            // Keep vertical hugging below NSStatusBarButton's container height constraint (priority 250)
+            // so the button never collapses below 22pt on macOS 26/27 when swapping images.
+            button.setContentHuggingPriority(.init(249), for: .vertical)
             button.wantsLayer = true
-            statusDot.frame = button.bounds
-            button.addSubview(statusDot)
-            counterView.frame = button.bounds
-            button.addSubview(counterView)
+            activityView.frame = button.bounds
+            button.addSubview(activityView)
         }
         popover.behavior = .transient
         popover.delegate = self
@@ -433,29 +306,71 @@ final class Veil: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         model.setVisible(false)
     }
 
-    private func ollamaAppearance(_ state: OllamaState) -> (symbol: String, label: String, dotColor: NSColor?) {
+    private lazy var sleepingShieldImage: NSImage = {
+        let outline = NSImage(systemSymbolName: "shield", accessibilityDescription: "模型已休眠")?
+            .withSymbolConfiguration(menuBarSymbolConfig.applying(.init(paletteColors: [.black])))
+        outline?.isTemplate = false
+        let size = outline?.size ?? NSSize(width: 17, height: 18)
+        let image = NSImage(size: size, flipped: true) { rect in
+            if let outline {
+                outline.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 0.80, respectFlipped: true, hints: nil)
+            }
+            let barHeight: CGFloat = 1.15
+            let spacing: CGFloat = 2.45
+            let leftX = rect.midX - 3.3
+            let centerY = rect.midY - 0.5
+            let widths: [CGFloat] = [6.6, 6.6, 4.6]
+            NSColor.black.withAlphaComponent(0.45).setFill()
+            for (index, width) in widths.enumerated() {
+                let y = centerY + CGFloat(index - 1) * spacing - barHeight / 2
+                let barRect = NSRect(x: leftX, y: y, width: width, height: barHeight)
+                NSBezierPath(roundedRect: barRect, xRadius: barHeight / 2, yRadius: barHeight / 2).fill()
+            }
+            return true
+        }
+        if let outline {
+            image.alignmentRect = outline.alignmentRect
+        }
+        image.isTemplate = true
+        image.accessibilityDescription = "模型已休眠"
+        return image
+    }()
+
+    private func ollamaAppearance(_ state: OllamaState) -> (symbol: String?, label: String, alpha: CGFloat) {
         switch state {
-        case .checking: ("shield", "正在检查 Ollama", nil)
-        case .loaded: ("checkmark.shield.fill", "模型已驻留", .systemGreen)
-        case .sleeping: ("lock.shield", "模型已休眠", .systemOrange)
-        case .offline: ("exclamationmark.shield.fill", "Ollama 离线", .systemRed)
-        case .missing: ("exclamationmark.shield", "脱敏模型未安装", .systemOrange)
-        case .residencyUnknown: ("questionmark.diamond", "模型驻留状态暂不可用", .systemOrange)
+        case .checking: ("shield", "正在检查 Ollama", 0.55)
+        case .loaded: ("checkmark.shield", "模型已驻留", 1.0)
+        case .sleeping: (nil, "模型已休眠", 1.0)
+        case .offline: ("exclamationmark.shield", "Ollama 离线", 1.0)
+        case .missing: ("exclamationmark.shield", "脱敏模型未安装", 0.85)
+        case .residencyUnknown: ("exclamationmark.shield", "模型驻留状态暂不可用", 0.85)
         }
     }
 
-    private func applyBaseSymbol(_ state: OllamaState) {
+    private func applyBaseSymbol(_ state: OllamaState, applyAlpha: Bool = true) {
         let appearance = ollamaAppearance(state)
-        let image = NSImage(systemSymbolName: appearance.symbol, accessibilityDescription: appearance.label)
-        image?.isTemplate = true
-        statusItem?.button?.image = image
+        let image: NSImage?
+        if state == .sleeping {
+            image = sleepingShieldImage
+        } else if let symbol = appearance.symbol {
+            let symbolImage = NSImage(systemSymbolName: symbol, accessibilityDescription: appearance.label)?
+                .withSymbolConfiguration(menuBarSymbolConfig)
+            symbolImage?.isTemplate = true
+            image = symbolImage
+        } else {
+            image = nil
+        }
+        if let button = statusItem?.button {
+            button.image = image
+            if applyAlpha {
+                button.alphaValue = appearance.alpha
+            }
+            button.layoutSubtreeIfNeeded()
+        }
     }
 
     private func setIcon(_ state: OllamaState) {
         currentOllamaState = state
-        let appearance = ollamaAppearance(state)
-        statusDot.color = appearance.dotColor
-        statusDot.isHidden = currentBadge != nil || appearance.dotColor == nil
         if currentBadge == nil {
             applyBaseSymbol(state)
         }
@@ -474,13 +389,6 @@ final class Veil: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         statusItem?.button?.setAccessibilityLabel(text)
     }
 
-    private func digitColor(for kind: BadgeKind) -> NSColor {
-        switch kind {
-        case .redact: NSColor(srgbRed: 0.0, green: 0.44, blue: 0.96, alpha: 1.0)
-        case .restore: NSColor(srgbRed: 0.08, green: 0.62, blue: 0.28, alpha: 1.0)
-        }
-    }
-
     private func setBadge(_ badge: BadgeSnapshot?) {
         let previous = currentBadge
         currentBadge = badge
@@ -489,23 +397,24 @@ final class Veil: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         guard let button = statusItem?.button else { return }
         guard let badge else {
             guard previous != nil else { return }
-            // Restore the base symbol underneath so the white shield backdrop cross-dissolves back smoothly.
-            applyBaseSymbol(currentOllamaState)
-            counterView.fadeOut { [weak self] in
+            // Restore the base symbol underneath so the monochrome activity shield cross-dissolves back smoothly.
+            applyBaseSymbol(currentOllamaState, applyAlpha: false)
+            activityView.frame = button.bounds
+            activityView.layoutSubtreeIfNeeded()
+            activityView.fadeOut { [weak self] in
                 guard let self, self.currentBadge == nil else { return }
-                self.statusDot.isHidden = self.ollamaAppearance(self.currentOllamaState).dotColor == nil
+                self.statusItem?.button?.alphaValue = self.ollamaAppearance(self.currentOllamaState).alpha
             }
             return
         }
 
-        statusDot.isHidden = true
-        button.image = nil
-        counterView.frame = button.bounds
-        counterView.show(
-            text: badge.text,
-            color: digitColor(for: badge.kind),
-            animatedFromHidden: previous == nil
-        )
+        // Use a transparent 22x22 placeholder instead of nil so NSStatusBarButton retains its full height.
+        button.alphaValue = 1.0
+        button.image = badgePlaceholderImage
+        button.layoutSubtreeIfNeeded()
+        activityView.frame = button.bounds
+        activityView.layoutSubtreeIfNeeded()
+        activityView.show(kind: badge.kind)
     }
 
     @objc private func togglePopover(_ sender: NSStatusBarButton) {
