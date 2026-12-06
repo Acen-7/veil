@@ -648,6 +648,323 @@ class CLITests(unittest.TestCase):
         self.execute("restore", safe, "--case", "word", "--template", source)
         self.assertEqual(paragraphs(self.root / "word.restored.docx"), paragraphs(source))
 
+    def execute_stdin(self, stdin_text, *args, expected=0, secrets=(NAME, OTHER, ID18, ID15, PHONE), **env):
+        result = subprocess.run([sys.executable, "-B", str(SCRIPT), *map(str, args)],
+                                input=stdin_text, env={**self.env, **env},
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                encoding="utf-8", timeout=15)
+        self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+        for secret in secrets:
+            self.assertNotIn(secret, result.stdout + result.stderr)
+        return result.stdout, result.stderr
+
+    def test_clip_redact_and_restore_stdin_reuses_temp_case_and_audits(self):
+        with mock_ollama(lambda path, body: names_response(NAME, OTHER)) as url:
+            out1, _ = self.execute_stdin(
+                f"联系人：{NAME}，手机 {PHONE}，证件 {ID18}",
+                "clip-redact", "--json", "--ollama-url", url,
+            )
+            payload1 = json.loads(out1)
+            self.assertTrue(payload1["case"].startswith("clip-"))
+            self.assertEqual(payload1["text"], "联系人：<<NAME_01>>，手机 <<PHONE_01>>，证件 <<ID_01>>")
+            self.assertEqual(payload1["total"], 3)
+
+            # Second quick redaction reuses the active clip-* case and keeps <<NAME_01>> consistent.
+            out2, _ = self.execute_stdin(
+                f"{NAME}与{OTHER}核对完毕。",
+                "clip-redact", "--json", "--ollama-url", url,
+            )
+            payload2 = json.loads(out2)
+            self.assertEqual(payload2["case"], payload1["case"])
+            self.assertEqual(payload2["text"], "<<NAME_01>>与<<NAME_02>>核对完毕。")
+
+        # Restore via stdin using the active clip-* case without specifying --case.
+        restored_out, _ = self.execute_stdin(
+            "回复：<<NAME_01>>与<<NAME_02>>，电话<<PHONE_01>>，证件<<ID_01>>。",
+            "clip-restore", "--json", secrets=(),
+        )
+        restored = json.loads(restored_out)
+        self.assertEqual(restored["case"], payload1["case"])
+        self.assertEqual(restored["text"], f"回复：{NAME}与{OTHER}，电话{PHONE}，证件{ID18}。")
+        self.assertEqual(restored["total"], 4)
+        self.assertEqual(restored["unmatched"], 0)
+
+        # Unmatched placeholder fails closed.
+        _, err = self.execute_stdin("残留 <<NAME_99>>", "clip-restore", expected=1, secrets=())
+        self.assertIn("UNMATCHED", err)
+
+        entries = audit_entries(self, self.vault)
+        self.assertEqual([e["channel"] for e in entries], ["quick", "quick", "quick", "quick"])
+        self.assertEqual([e["action"] for e in entries], ["clip_redact", "clip_redact", "clip_restore", "clip_restore"])
+        self.assertEqual([e["status"] for e in entries], ["ok", "ok", "ok", "blocked"])
+
+    def test_clip_redact_files_docx_csv_and_guards(self):
+        docx_path = self.root / f"{NAME}_材料.docx"
+        build_docx(docx_path)
+        csv_path = self.fixture("名单.csv", f"姓名,手机\n{OTHER},{PHONE}\n")
+
+        with mock_ollama(lambda path, body: names_response(NAME, OTHER)) as url:
+            out, _ = self.execute("clip-redact", docx_path, csv_path, "--json", "--ollama-url", url)
+            payload = json.loads(out)
+            text = payload["text"]
+            # DOCX output must be anchor-free and original filename must never leak.
+            self.assertNotIn("<!--", text)
+            self.assertNotIn(f"{NAME}_材料", text)
+            self.assertIn("记录：<<NAME_01>>到场。", text)
+            self.assertIn("| 姓名 | 手机 |", text)
+            self.assertIn("| <<NAME_02>> | <<PHONE_02>> |", text)
+            self.assertIn("\n\n---\n\n", text)
+
+        # Vault file is rejected.
+        map_path = next((self.vault / "cases").glob("clip-*/map.json"))
+        _, err = self.execute("clip-redact", map_path, "--regex-only", expected=1, secrets=())
+        self.assertIn("INPUT_VAULT", err)
+
+        # Already-redacted text is rejected.
+        _, err = self.execute_stdin("<<NAME_01>>", "clip-redact", "--regex-only", expected=1, secrets=())
+        self.assertIn("INPUT_TOKEN", err)
+
+        # Offline Ollama fails closed.
+        _, err = self.execute_stdin(f"{NAME}测试", "clip-redact", "--ollama-url", "http://127.0.0.1:1", expected=1)
+        self.assertIn("OLLAMA_UNAVAILABLE", err)
+
+    def test_purge_expired_and_all_clip_preserves_formal_cases(self):
+        formal = self.fixture("formal.md", f"姓名：{NAME}")
+        self.execute("redact", formal, "--case", "formal-case", "--regex-only")
+        self.execute_stdin(f"姓名：{OTHER}", "clip-redact", "--regex-only")
+        clip_map = next((self.vault / "cases").glob("clip-*/map.json"))
+
+        # Fresh clip-* survives --expired-clip.
+        stdout, _ = self.execute("purge", "--expired-clip", "--ttl-hours", "24")
+        self.assertIn("removed=0", stdout)
+        self.assertTrue(clip_map.exists())
+
+        # Backdate mtime by 48 hours -> expired clip-* is removed, formal case remains intact.
+        old_time = clip_map.stat().st_mtime - 48 * 3600
+        os.utime(clip_map, (old_time, old_time))
+        stdout, _ = self.execute("purge", "--expired-clip", "--ttl-hours", "24")
+        self.assertIn("removed=1", stdout)
+        self.assertFalse(clip_map.exists())
+        self.assertTrue((self.vault / "cases" / "formal-case" / "map.json").exists())
+
+        # Missing clip map gives CLIP_MAP_MISSING.
+        _, err = self.execute_stdin("<<NAME_01>>", "clip-restore", expected=1, secrets=())
+        self.assertIn("CLIP_MAP_MISSING", err)
+
+        # --all-clip removes fresh clip-* while preserving formal-case.
+        self.execute_stdin(f"姓名：{OTHER}", "clip-redact", "--regex-only")
+        stdout, _ = self.execute("purge", "--all-clip")
+        self.assertIn("removed=1", stdout)
+        self.assertEqual(list((self.vault / "cases").glob("clip-*/map.json")), [])
+        self.assertTrue((self.vault / "cases" / "formal-case" / "map.json").exists())
+
+    def test_clip_to_dir_redacts_and_restores_documents_and_generates_docx(self):
+        staged = self.root / "staged"
+        docx_path = self.root / f"{NAME}_原件.docx"
+        build_docx(docx_path)
+
+        with mock_ollama(lambda path, body: names_response(NAME, OTHER)) as url:
+            out, _ = self.execute("clip-redact", docx_path, "--to-dir", staged, "--json", "--ollama-url", url)
+            payload = json.loads(out)
+            self.assertEqual(len(payload["files"]), 1)
+            safe_docx = Path(payload["files"][0])
+            self.assertTrue(safe_docx.exists())
+            self.assertEqual(safe_docx.suffix, ".docx")
+            self.assertNotIn(NAME, safe_docx.name)
+            safe_paras = paragraphs(safe_docx)
+            self.assertEqual(safe_paras["P0001"], "记录：<<NAME_01>>到场。")
+            self.assertEqual(safe_paras["H001.P0001"], "页眉：<<NAME_02>>")
+
+        # Restore the redacted .docx back to a restored .docx file preserving structure.
+        restored_out, _ = self.execute("clip-restore", safe_docx, "--to-dir", staged, "--json", secrets=())
+        restored_payload = json.loads(restored_out)
+        restored_docx = Path(restored_payload["files"][0])
+        self.assertTrue(restored_docx.exists())
+        self.assertEqual(restored_docx.suffix, ".docx")
+        self.assertEqual(paragraphs(restored_docx), paragraphs(docx_path))
+
+        # Restore redacted text from stdin into a standalone valid .docx document.
+        text_docx_out, _ = self.execute_stdin(
+            "审定意见：\n<<NAME_01>>与<<NAME_02>>已确认。\n",
+            "clip-restore", "--to-dir", staged, "--json", secrets=(),
+        )
+        text_docx = Path(json.loads(text_docx_out)["files"][0])
+        self.assertTrue(text_docx.exists())
+        self.assertEqual(text_docx.suffix, ".docx")
+        text_paras = list(paragraphs(text_docx).values())
+        self.assertIn("审定意见：", text_paras)
+        self.assertIn(f"{NAME}与{OTHER}已确认。", text_paras)
+
+        # Output directory inside vault is rejected.
+        _, err = self.execute("clip-redact", docx_path, "--to-dir", self.vault / "out", "--regex-only", expected=1, secrets=())
+        self.assertIn("OUTPUT_VAULT", err)
+
+    def test_clip_smart_auto_detects_redact_and_restore_for_text_and_docx(self):
+        staged = self.root / "smart-staged"
+        docx_path = self.root / f"{NAME}_原件.docx"
+        build_docx(docx_path)
+
+        # 1. Unredacted stdin text -> auto-redacts.
+        with mock_ollama(lambda path, body: names_response(NAME, OTHER)) as url:
+            out1, _ = self.execute_stdin(
+                f"联系人：{NAME}，电话 {PHONE}",
+                "clip-smart", "--json", "--ollama-url", url,
+            )
+            p1 = json.loads(out1)
+            self.assertEqual(p1["mode"], "redact")
+            self.assertEqual(p1["text"], "联系人：<<NAME_01>>，电话 <<PHONE_01>>")
+
+            # 2. Redacted stdin text -> auto-restores (no Ollama needed!).
+            out2, _ = self.execute_stdin(
+                "回复：<<NAME_01>>（<<PHONE_01>>）",
+                "clip-smart", "--json", "--ollama-url", "http://127.0.0.1:1", secrets=(),
+            )
+            p2 = json.loads(out2)
+            self.assertEqual(p2["mode"], "restore")
+            self.assertEqual(p2["text"], f"回复：{NAME}（{PHONE}）")
+
+            # 3. Unredacted .docx file -> auto-redacts to redacted .docx when --redact-to-dir is given.
+            out3, _ = self.execute(
+                "clip-smart", docx_path, "--redact-to-dir", staged, "--restore-to-dir", staged,
+                "--json", "--ollama-url", url,
+            )
+            p3 = json.loads(out3)
+            self.assertEqual(p3["mode"], "redact")
+            safe_docx = Path(p3["files"][0])
+            self.assertEqual(paragraphs(safe_docx)["P0001"], "记录：<<NAME_01>>到场。")
+
+            # 4. Redacted .docx file -> auto-restores to restored .docx preserving layout.
+            out4, _ = self.execute(
+                "clip-smart", safe_docx, "--restore-to-dir", staged, "--json",
+                "--ollama-url", "http://127.0.0.1:1", secrets=(),
+            )
+            p4 = json.loads(out4)
+            self.assertEqual(p4["mode"], "restore")
+            restored_docx = Path(p4["files"][0])
+            self.assertEqual(paragraphs(restored_docx), paragraphs(docx_path))
+
+            # 5. Mixed unredacted + redacted files are rejected cleanly.
+            _, err = self.execute(
+                "clip-smart", docx_path, safe_docx, "--restore-to-dir", staged,
+                "--regex-only", expected=1, secrets=(),
+            )
+            self.assertIn("MIXED_INPUT", err)
+
+        entries = audit_entries(self, self.vault)
+        self.assertEqual([e["action"] for e in entries[:4]], ["clip_redact", "clip_restore", "clip_redact", "clip_restore"])
+        self.assertEqual([e["channel"] for e in entries[:4]], ["quick", "quick", "quick", "quick"])
+
+    def test_clip_smart_full_xlsx_and_csv_redaction_and_restoration_roundtrip(self):
+        staged = self.root / "table-staged"
+        xlsx_path = self.root / f"{NAME}_清单.xlsx"
+        ss_ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+        parts = {
+            "[Content_Types].xml": (
+                f'<Types xmlns="{CONTENT}">'
+                '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+                '<Default Extension="xml" ContentType="application/xml"/>'
+                '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+                '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+                '<Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/>'
+                '</Types>'
+            ),
+            "_rels/.rels": f'<Relationships xmlns="{REL}"><Relationship Id="rId1" Type="{R}/officeDocument" Target="xl/workbook.xml"/></Relationships>',
+            "xl/_rels/workbook.xml.rels": (
+                f'<Relationships xmlns="{REL}">'
+                f'<Relationship Id="rId1" Type="{R}/worksheet" Target="worksheets/sheet1.xml"/>'
+                f'<Relationship Id="rId2" Type="{R}/sharedStrings" Target="sharedStrings.xml"/>'
+                '</Relationships>'
+            ),
+            "xl/workbook.xml": (
+                f'<workbook xmlns="{ss_ns}" xmlns:r="{R}">'
+                '<sheets><sheet name="清单" sheetId="1" r:id="rId1"/></sheets></workbook>'
+            ),
+            "xl/sharedStrings.xml": (
+                f'<sst xmlns="{ss_ns}" count="8" uniqueCount="8">'
+                '<si><t>清单</t></si>'
+                '<si><t>编号</t></si>'
+                '<si><t>名称</t></si>'
+                '<si><t>特征</t></si>'
+                '<si><t>手机</t></si>'
+                f'<si><t>{NAME}</t></si>'
+                f'<si><t>{ID18}</t></si>'
+                f'<si><t>{OTHER}</t></si>'
+                '</sst>'
+            ),
+            "xl/worksheets/sheet1.xml": (
+                f'<worksheet xmlns="{ss_ns}"><sheetData>'
+                '<row r="1"><c r="A1" t="s"><v>0</v></c></row>'
+                '<row r="2"><c r="A2" t="s"><v>1</v></c><c r="B2" t="s"><v>2</v></c><c r="C2" t="s"><v>3</v></c><c r="D2" t="s"><v>4</v></c></row>'
+                '<row r="3"><c r="A3"><v>1</v></c><c r="B3" t="s"><v>5</v></c><c r="C3" t="s"><v>6</v></c><c r="D3"><v>19900002468</v></c></row>'
+                f'<row r="4"><c r="A4"><v>2</v></c><c r="B4" t="s"><v>7</v></c><c r="C4" t="inlineStr"><is><t>{ID15}</t></is></c><c r="D4" t="s"><v>0</v></c></row>'
+                '</sheetData></worksheet>'
+            ),
+        }
+        with zipfile.ZipFile(xlsx_path, "w", compression=zipfile.ZIP_DEFLATED) as package:
+            for member, xml in parts.items():
+                package.writestr(member, xml)
+
+        csv_path = self.root / "人员表.csv"
+        csv_text = f"标题,备注,,,\n编号,名称,手机,,,\n1,{NAME},{PHONE},,,\n2,{OTHER},19900002468,,,\n"
+        csv_path.write_bytes(csv_text.encode("gb18030"))
+
+        with mock_ollama(lambda path, body: names_response(NAME, OTHER)) as url:
+            # 1. Full in-place .xlsx redaction via clip-smart --to-dir (including numeric phone cell!).
+            out_x, _ = self.execute(
+                "clip-smart", xlsx_path, "--to-dir", staged, "--json", "--ollama-url", url,
+                secrets=(NAME, OTHER, ID18, ID15, "19900002468"),
+            )
+            px = json.loads(out_x)
+            self.assertEqual(px["mode"], "redact")
+            safe_xlsx = Path(px["files"][0])
+            self.assertEqual(safe_xlsx.suffix, ".xlsx")
+            self.assertNotIn(NAME, safe_xlsx.name)
+            safe_rows = [list(rows) for _, rows in CLI.xlsx_sheets(safe_xlsx)][0]
+            self.assertEqual(safe_rows[2], ["1", "<<NAME_01>>", "<<ID_01>>", "<<PHONE_01>>"])
+            self.assertEqual(safe_rows[3], ["2", "<<NAME_02>>", "<<ID_02>>", "清单"])
+
+            # 2. Auto-restore redacted .xlsx back to original values via clip-smart --to-dir.
+            out_xr, _ = self.execute(
+                "clip-smart", safe_xlsx, "--to-dir", staged, "--json",
+                "--ollama-url", "http://127.0.0.1:1", secrets=(),
+            )
+            pxr = json.loads(out_xr)
+            self.assertEqual(pxr["mode"], "restore")
+            restored_xlsx = Path(pxr["files"][0])
+            restored_rows = [list(rows) for _, rows in CLI.xlsx_sheets(restored_xlsx)][0]
+            self.assertEqual(restored_rows[2], ["1", NAME, ID18, "19900002468"])
+            self.assertEqual(restored_rows[3], ["2", OTHER, ID15, "清单"])
+
+            # 3. Full in-place GB18030 .csv redaction & auto-restore roundtrip.
+            out_c, _ = self.execute(
+                "clip-smart", csv_path, "--to-dir", staged, "--json", "--ollama-url", url,
+                secrets=(NAME, OTHER, PHONE, "19900002468"),
+            )
+            pc = json.loads(out_c)
+            self.assertEqual(pc["mode"], "redact")
+            safe_csv = Path(pc["files"][0])
+            self.assertEqual(safe_csv.suffix, ".csv")
+            safe_csv_text = safe_csv.read_bytes().decode("gb18030")
+            self.assertIn("<<NAME_01>>", safe_csv_text)
+            self.assertIn("<<NAME_02>>", safe_csv_text)
+            self.assertNotIn(NAME, safe_csv_text)
+            self.assertNotIn("19900002468", safe_csv_text)
+
+            out_cr, _ = self.execute(
+                "clip-smart", safe_csv, "--to-dir", staged, "--json",
+                "--ollama-url", "http://127.0.0.1:1", secrets=(),
+            )
+            pcr = json.loads(out_cr)
+            self.assertEqual(pcr["mode"], "restore")
+            restored_csv = Path(pcr["files"][0])
+            self.assertEqual(restored_csv.read_bytes().decode("gb18030"), csv_text)
+
+            # 4. Markdown preview trims trailing empty columns cleanly.
+            preview_out, _ = self.execute("clip-redact", csv_path, "--json", "--ollama-url", url, secrets=(NAME, OTHER, PHONE, "19900002468"))
+            preview_md = json.loads(preview_out)["text"]
+            self.assertIn("| 标题 | 备注 |  |", preview_md)
+            self.assertNotIn("|  |  |  |", preview_md)
+
 
 if __name__ == "__main__":
     unittest.main()

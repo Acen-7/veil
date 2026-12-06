@@ -20,7 +20,7 @@ import re
 import stat
 import sys
 import tempfile
-from time import monotonic_ns
+from time import monotonic_ns, time as current_time
 from types import SimpleNamespace
 import unicodedata
 from urllib import error as url_error, request
@@ -28,6 +28,7 @@ from urllib.parse import unquote, urlsplit
 from uuid import uuid4
 from xml.dom import Node, minidom
 from xml.etree import ElementTree
+from xml.sax.saxutils import escape as xml_escape
 import zipfile
 
 
@@ -50,6 +51,7 @@ STOP_NAMES = set("""
 被告单位 联系电话 身份证 身份证号 手机号 公安机关
 """.split())
 HAN = r"\u3400-\u9fff\U00020000-\U000323af"
+HAN_PAIR = re.compile(rf"[{HAN}]{{2}}")
 NAME_FORM = re.compile(rf"(?:[{HAN}]{{2,6}}|[{HAN}]{{1,12}}(?:·[{HAN}]{{1,12}})+)")
 MASKED_NAME = re.compile(r"(?:[^·]{0,2}某{1,2}|某{1,2}[^·]{0,2}|[XxＸｘ某]{2,6})")
 NAME_HEADERS = frozenset("姓名 联系人 当事人 收件人 发货人 户名 开户人 对方姓名 客户姓名".split())
@@ -61,6 +63,9 @@ HAS_CHUNK_LIMIT = 1200
 AUDIT_MAX_BYTES = 2 * 1024 * 1024
 AUDIT_KEEP_LINES = 2000
 AUDIT_BLOCKED = {"OUTPUT_PROTECTED", "INPUT_VAULT", "OUTPUT_SOURCE", "OUTPUT_EXISTS", "UNMATCHED"}
+CLIP_PREFIX = "clip-"
+DEFAULT_CLIP_TTL_HOURS = 24.0
+CLIP_SAMPLE_ROWS = 20
 
 
 class RedactError(Exception):
@@ -1006,6 +1011,57 @@ def xlsx_rich_text_nodes(container):
     return nodes
 
 
+def matching_names(value, names, lengths):
+    if not names or not value:
+        return ()
+    size_limit = len(value)
+    return {value[start:start + size] for size in lengths if size <= size_limit
+            for start in range(size_limit - size + 1)
+            if value[start:start + size] in names}
+
+
+def redact_dom_nodes(nodes, mapping, names, lengths, allow, usage, *, preserve_space=True):
+    pieces = []
+    offset = 0
+    for node in nodes:
+        value = dom_text_value(node)
+        if value:
+            pieces.append((offset, offset + len(value), node, value))
+            offset += len(value)
+    if not pieces:
+        return False
+    full_text = "".join(value for _, _, _, value in pieces)
+    matches = matching_names(full_text, names, lengths)
+    edits = redact_edits(full_text, mapping, matches, allow, usage)
+    if not edits:
+        return False
+    ends = [end for _, end, _, _ in pieces]
+    changes = {}
+    for start, end, new in edits:
+        index = min(bisect_right(ends, start), len(pieces) - 1)
+        while index < len(pieces):
+            first, last, node, _ = pieces[index]
+            if first >= end:
+                break
+            changes.setdefault(node, []).append((max(0, start - first), min(end, last) - first, new))
+            new = ""
+            index += 1
+    for _, _, node, value in pieces:
+        if node in changes:
+            set_dom_text(node, apply_spans(value, changes[node]), preserve_space=preserve_space)
+    return True
+
+
+def redact_dom_element(node, mapping, names, lengths, allow, usage, *, preserve_space=False):
+    original = dom_text_value(node)
+    matches = matching_names(original, names, lengths)
+    edits = redact_edits(original, mapping, matches, allow, usage)
+    if not edits:
+        return False
+    set_dom_text(node, apply_spans(original, edits), preserve_space=preserve_space)
+    return True
+
+
 def restore_dom_nodes(nodes, mapping, usage, *, preserve_space=True):
     pieces = []
     offset = 0
@@ -1118,6 +1174,135 @@ class XlsxDocument:
             raise
         except (zipfile.BadZipFile, ElementTree.ParseError, KeyError, ValueError, IndexError):
             raise RedactError("XLSX_INVALID XLSX 表格结构无效。") from None
+
+    def iter_texts(self):
+        workbook, _ = self.parts["xl/workbook.xml"]
+        for sheet in xlsx_dom_elements(workbook, "sheet"):
+            yield sheet.getAttribute("name")
+        for defined in xlsx_dom_elements(workbook, "definedName"):
+            yield dom_text_value(defined)
+        if self.shared_member is not None:
+            shared_xml, _ = self.parts[self.shared_member]
+            for item in xlsx_dom_elements(shared_xml, "si"):
+                yield "".join(dom_text_value(node) for node in xlsx_rich_text_nodes(item))
+        for member in self.worksheets:
+            sheet_xml, _ = self.parts[member]
+            for cell in xlsx_dom_elements(sheet_xml, "c"):
+                kind = cell.getAttribute("t")
+                if kind == "inlineStr":
+                    inline_node = next(xlsx_dom_children(cell, "is"), None)
+                    if inline_node is not None:
+                        yield "".join(dom_text_value(node) for node in xlsx_rich_text_nodes(inline_node))
+                formula = next(xlsx_dom_children(cell, "f"), None)
+                if formula is not None:
+                    yield dom_text_value(formula)
+                if kind == "str":
+                    value_node = next(xlsx_dom_children(cell, "v"), None)
+                    if value_node is not None:
+                        yield dom_text_value(value_node)
+            for header_footer in xlsx_dom_elements(sheet_xml, "headerFooter"):
+                for child in xlsx_dom_children(header_footer):
+                    if child.localName in XLSX_HEADER_FOOTER_TAGS:
+                        yield dom_text_value(child)
+        for member in self.comments:
+            comment_xml, _ = self.parts[member]
+            for comment in xlsx_dom_elements(comment_xml, "comment"):
+                text_node = next(xlsx_dom_children(comment, "text"), None)
+                if text_node is not None:
+                    yield "".join(dom_text_value(node) for node in xlsx_rich_text_nodes(text_node))
+        for member in self.threaded_comments:
+            threaded_xml, _ = self.parts[member]
+            for node in threaded_xml.getElementsByTagName("*"):
+                if node.localName == "text":
+                    yield dom_text_value(node)
+
+    def redact(self, mapping, names, lengths, allow, usage):
+        workbook, wb_changed = self.parts["xl/workbook.xml"]
+        sheet_names = []
+        sheet_name_changed = False
+        for sheet in xlsx_dom_elements(workbook, "sheet"):
+            name = sheet.getAttribute("name")
+            edits = redact_edits(name, mapping, matching_names(name, names, lengths), allow, usage)
+            if edits:
+                redacted = apply_spans(name, edits)
+                if not redacted.strip() or len(redacted) > 31 or XLSX_SHEET_INVALID.search(redacted):
+                    raise RedactError("XLSX_SHEET_NAME 工作表名称脱敏后无效。")
+                sheet.setAttribute("name", redacted)
+                wb_changed = True
+                sheet_name_changed = True
+                name = redacted
+            sheet_names.append(name.casefold())
+        if sheet_name_changed and len(sheet_names) != len(set(sheet_names)):
+            raise RedactError("XLSX_SHEET_NAME 工作表名称脱敏后重复。")
+        for defined in xlsx_dom_elements(workbook, "definedName"):
+            changed = redact_dom_element(defined, mapping, names, lengths, allow, usage)
+            wb_changed = wb_changed or changed
+        self.parts["xl/workbook.xml"][1] = wb_changed
+
+        if self.shared_member is not None:
+            shared_xml, shared_changed = self.parts[self.shared_member]
+            for item in xlsx_dom_elements(shared_xml, "si"):
+                changed = redact_dom_nodes(xlsx_rich_text_nodes(item), mapping, names, lengths, allow, usage)
+                shared_changed = shared_changed or changed
+            self.parts[self.shared_member][1] = shared_changed
+
+        for member in self.worksheets:
+            sheet_xml, sheet_changed = self.parts[member]
+            for cell in xlsx_dom_elements(sheet_xml, "c"):
+                kind = cell.getAttribute("t")
+                formula = next(xlsx_dom_children(cell, "f"), None)
+                if kind == "inlineStr":
+                    inline_node = next(xlsx_dom_children(cell, "is"), None)
+                    if inline_node is not None:
+                        changed = redact_dom_nodes(xlsx_rich_text_nodes(inline_node), mapping, names, lengths, allow, usage)
+                        sheet_changed = sheet_changed or changed
+                if formula is not None:
+                    changed = redact_dom_element(formula, mapping, names, lengths, allow, usage)
+                    sheet_changed = sheet_changed or changed
+                if kind == "str":
+                    value_node = next(xlsx_dom_children(cell, "v"), None)
+                    if value_node is not None:
+                        changed = redact_dom_element(value_node, mapping, names, lengths, allow, usage)
+                        sheet_changed = sheet_changed or changed
+                elif kind in ("", "n") and formula is None:
+                    value_node = next(xlsx_dom_children(cell, "v"), None)
+                    if value_node is not None:
+                        original = dom_text_value(value_node).strip()
+                        edits = redact_edits(original, mapping, (), allow, usage)
+                        if edits:
+                            redacted = apply_spans(original, edits)
+                            prefix = f"{cell.prefix}:" if cell.prefix else ""
+                            cell.setAttribute("t", "inlineStr")
+                            cell.removeChild(value_node)
+                            inline_node = sheet_xml.createElementNS(cell.namespaceURI, prefix + "is")
+                            text_node = sheet_xml.createElementNS(cell.namespaceURI, prefix + "t")
+                            set_dom_text(text_node, redacted, preserve_space=True)
+                            inline_node.appendChild(text_node)
+                            cell.appendChild(inline_node)
+                            sheet_changed = True
+            for header_footer in xlsx_dom_elements(sheet_xml, "headerFooter"):
+                for child in xlsx_dom_children(header_footer):
+                    if child.localName in XLSX_HEADER_FOOTER_TAGS:
+                        changed = redact_dom_element(child, mapping, names, lengths, allow, usage)
+                        sheet_changed = sheet_changed or changed
+            self.parts[member][1] = sheet_changed
+
+        for member in self.comments:
+            comment_xml, comment_changed = self.parts[member]
+            for comment in xlsx_dom_elements(comment_xml, "comment"):
+                text_node = next(xlsx_dom_children(comment, "text"), None)
+                if text_node is not None:
+                    changed = redact_dom_nodes(xlsx_rich_text_nodes(text_node), mapping, names, lengths, allow, usage)
+                    comment_changed = comment_changed or changed
+            self.parts[member][1] = comment_changed
+
+        for member in self.threaded_comments:
+            threaded_xml, threaded_changed = self.parts[member]
+            for node in threaded_xml.getElementsByTagName("*"):
+                if node.localName == "text":
+                    changed = redact_dom_element(node, mapping, names, lengths, allow, usage)
+                    threaded_changed = threaded_changed or changed
+            self.parts[member][1] = threaded_changed
 
     def restore(self, mapping, usage):
         unmatched = 0
@@ -1798,21 +1983,610 @@ def status(args, vault):
           f"lock={lock} cases={cases} sessions={sessions}")
 
 
-def purge(args, vault):
-    with vault.lock():
-        if args.all_sessions:
-            files = list(vault.sessions.glob("*.json"))
-        else:
-            _, _, path = vault.config(args)
-            vault.check_parent(path)
-            files = [path]
-        removed = 0
-        for path in files:
+def purge_clip_cases(vault, ttl_hours=None):
+    cutoff = None if ttl_hours is None else current_time() - max(0.0, float(ttl_hours)) * 3600.0
+    removed = 0
+    for entry in sorted(vault.cases.iterdir()):
+        if not entry.name.startswith(CLIP_PREFIX) or entry.is_symlink() or not entry.is_dir():
+            continue
+        map_file = entry / "map.json"
+        if map_file.is_symlink():
+            continue
+        if not map_file.is_file():
             try:
-                path.unlink()
-                removed += 1
+                entry.rmdir()
+            except OSError:
+                pass
+            continue
+        if cutoff is not None:
+            try:
+                if map_file.stat().st_mtime >= cutoff:
+                    continue
             except FileNotFoundError:
                 continue
+        try:
+            map_file.unlink()
+            removed += 1
+        except FileNotFoundError:
+            continue
+        try:
+            entry.rmdir()
+        except OSError:
+            pass
+    return removed
+
+
+def active_clip_case(vault, ttl_hours, *, create):
+    with vault.lock():
+        purge_clip_cases(vault, ttl_hours=ttl_hours)
+        newest = None
+        for entry in vault.cases.iterdir():
+            if not entry.name.startswith(CLIP_PREFIX) or entry.is_symlink() or not entry.is_dir():
+                continue
+            map_file = entry / "map.json"
+            if map_file.is_symlink() or not map_file.is_file():
+                continue
+            try:
+                mtime = map_file.stat().st_mtime_ns
+            except FileNotFoundError:
+                continue
+            candidate = (mtime, entry.name)
+            if newest is None or candidate > newest:
+                newest = candidate
+        if newest is not None:
+            return newest[1]
+    if not create:
+        raise RedactError("CLIP_MAP_MISSING 找不到可用的临时脱敏映射。")
+    return f"{CLIP_PREFIX}{datetime.now().strftime('%Y%m%d')}-{uuid4().hex[:8]}"
+
+
+def _path_key(path):
+    return tuple(unicodedata.normalize("NFC", part).casefold() for part in path.parts)
+
+
+def _beneath(path, root):
+    root_key = _path_key(root)
+    return _path_key(path)[:len(root_key)] == root_key
+
+
+def check_clip_input(path, vault):
+    candidate = Path(os.path.abspath(Path(path).expanduser()))
+    roots = [Path(DEFAULT_VAULT).expanduser(), vault.root]
+    if any(_beneath(candidate, root) for root in roots):
+        raise RedactError("INPUT_VAULT 输入文件位于映射库。")
+    resolved = candidate.resolve()
+    if any(_beneath(resolved, root.resolve()) for root in roots):
+        raise RedactError("INPUT_VAULT 输入文件位于映射库。")
+    if not candidate.exists() or not candidate.is_file():
+        raise RedactError("FILE_MISSING 输入文件不存在。")
+    return candidate
+
+
+def _md_cell(value):
+    return str(value).replace("|", "\\|").replace("\r\n", "\n").replace("\r", "\n").replace("\n", "<br>").strip()
+
+
+def format_sheets_markdown(sheets):
+    sections = []
+    for sheet in sheets:
+        title = sheet.get("sheet", "表格")
+        headers = list(sheet.get("headers", []))
+        rows = list(sheet.get("sample_rows", []))
+        total = sheet.get("total_rows", len(rows))
+        lines = [f"### {title}"]
+        all_rows = [headers, *rows]
+        width = 0
+        for row in all_rows:
+            for index in range(len(row) - 1, -1, -1):
+                if str(row[index]).strip():
+                    width = max(width, index + 1)
+                    break
+        if width == 0:
+            lines.append("> 空表")
+            sections.append("\n".join(lines))
+            continue
+        headers = (headers + [""] * width)[:width]
+        if not any(str(cell).strip() for cell in headers):
+            headers = [f"列{index + 1}" for index in range(width)]
+        lines.append(f"> 共 {total} 行，已脱敏展示前 {len(rows)} 行")
+        lines.append("")
+        lines.append("| " + " | ".join(_md_cell(cell) for cell in headers) + " |")
+        lines.append("| " + " | ".join("---" for _ in headers) + " |")
+        for row in rows:
+            padded = (list(row) + [""] * width)[:width]
+            lines.append("| " + " | ".join(_md_cell(cell) for cell in padded) + " |")
+        sections.append("\n".join(lines))
+    return "\n\n".join(sections)
+
+
+def redact_plain_text(value, args, vault, case):
+    if not value or not value.strip():
+        raise RedactError("INPUT_EMPTY 输入内容为空。")
+    if TOKEN.search(value):
+        raise RedactError("INPUT_TOKEN 原文已含有效形式的占位符。")
+    text_args = SimpleNamespace(case=case, allow=None, deny=None, regex_only=args.regex_only,
+                                model=args.model, ollama_url=args.ollama_url)
+    kind, _, map_file = vault.config(text_args)
+    allow, deny = term_lists(text_args, vault, kind, map_file)
+    names = model_names(vault, text_args, value) | deny | labeled_names(value) | set(markdown_names(value))
+    usage = new_usage()
+    with vault.lock():
+        previous = vault.load(map_file, required=False)
+        mapping = Mapping(previous.entries if previous else None)
+        names.update(mapping_names(mapping))
+        names.difference_update(allow)
+        redacted = apply_spans(value, redact_edits(value, mapping, names, allow, usage))
+        vault.save(map_file, mapping)
+    return redacted, usage_counts(usage)
+
+
+def redact_file_for_clip(source, args, vault, case):
+    suffix = source.suffix.lower()
+    if suffix in TABLE_TYPES:
+        result = inspect_table(source, case, sample_rows=args.sample_rows, vault=vault,
+                               regex_only=args.regex_only, ollama_url=args.ollama_url)
+        return format_sheets_markdown(result["sheets"]), result["entity_counts"]
+    if suffix not in READ_DOC_TYPES:
+        raise RedactError("INPUT_FORMAT 快捷脱敏支持 .md、.txt、.docx、.ofd、.xlsx 和 .csv。")
+    doc_args = SimpleNamespace(input=source, case=case, regex_only=args.regex_only, allow=None, deny=None,
+                               model=args.model, ollama_url=args.ollama_url)
+    with redact_document(doc_args, vault, use_known_names=True) as document:
+        if document.word:
+            text = "\n\n".join(text for paragraph in document.word.paragraphs if (text := paragraph.text().strip()))
+        else:
+            text = document.value
+        return text, usage_counts(document.usage)
+
+
+def check_clip_output_dir(path, vault):
+    candidate = Path(os.path.abspath(Path(path).expanduser()))
+    roots = [Path(DEFAULT_VAULT).expanduser(), vault.root]
+    if any(_beneath(candidate, root) for root in roots):
+        raise RedactError("OUTPUT_VAULT 输出路径必须位于映射库之外。")
+    candidate.mkdir(mode=0o700, parents=True, exist_ok=True)
+    resolved = candidate.resolve()
+    if any(_beneath(resolved, root.resolve()) for root in roots):
+        raise RedactError("OUTPUT_VAULT 输出路径必须位于映射库之外。")
+    return resolved
+
+
+XML_ILLEGAL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+
+
+def write_simple_docx(path, text):
+    cleaned = XML_ILLEGAL.sub("", text).replace("\r\n", "\n").replace("\r", "\n")
+    paragraphs = cleaned.split("\n")
+    body_parts = []
+    for line in paragraphs:
+        if line:
+            body_parts.append(f'<w:p><w:r><w:t xml:space="preserve">{xml_escape(line)}</w:t></w:r></w:p>')
+        else:
+            body_parts.append("<w:p/>")
+    document_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        f'<w:body>{"".join(body_parts)}<w:sectPr/></w:body></w:document>'
+    )
+    content_types = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        '<Default Extension="xml" ContentType="application/xml"/>'
+        '<Override PartName="/word/document.xml" '
+        'ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+        '</Types>'
+    )
+    rels = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" '
+        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" '
+        'Target="word/document.xml"/>'
+        '</Relationships>'
+    )
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as package:
+        package.writestr("[Content_Types].xml", content_types)
+        package.writestr("_rels/.rels", rels)
+        package.writestr("word/document.xml", document_xml)
+
+
+def _staged_clip_name(prefix, suffix):
+    stamp = datetime.now().strftime("%H%M%S")
+    return f"{prefix}-{stamp}-{uuid4().hex[:4]}{suffix}"
+
+
+def _unique_han_fragments(texts):
+    seen = set()
+    fragments = []
+    for text in texts:
+        stripped = str(text).strip()
+        if stripped and stripped not in seen and HAN_PAIR.search(stripped):
+            seen.add(stripped)
+            fragments.append(stripped)
+    return fragments
+
+
+def redact_xlsx_to_dir(source, output_dir, args, vault, case):
+    package = XlsxDocument(source)
+    all_texts = list(package.iter_texts())
+    if any(TOKEN.search(text) for text in all_texts):
+        raise RedactError("INPUT_TOKEN 原文已含有效形式的占位符。")
+    _, column_names = scan_table(source, 0)
+    text_args = SimpleNamespace(case=case, allow=None, deny=None, regex_only=args.regex_only,
+                                model=args.model, ollama_url=args.ollama_url)
+    kind, _, map_file = vault.config(text_args)
+    allow, deny = term_lists(text_args, vault, kind, map_file)
+    han_fragments = _unique_han_fragments(all_texts)
+    names = set(column_names) | deny
+    for fragment in han_fragments:
+        names.update(labeled_names(fragment))
+    names.update(model_names(vault, text_args, "\n".join(han_fragments)))
+    usage = new_usage()
+    with vault.lock():
+        previous = vault.load(map_file, required=False)
+        mapping = Mapping(previous.entries if previous else None)
+        names.update(mapping_names(mapping))
+        names.difference_update(allow)
+        lengths = {len(name) for name in names}
+        package.redact(mapping, names, lengths, allow, usage)
+        dest = output_dir / _staged_clip_name("veil-safe", ".xlsx")
+        try:
+            with staged_file(output_dir) as temporary:
+                package.write(temporary)
+                sync_file(temporary)
+                os.link(temporary, dest)
+            vault.save(map_file, mapping)
+        except Exception:
+            dest.unlink(missing_ok=True)
+            raise
+    return dest, usage_counts(usage)
+
+
+def redact_csv_to_dir(source, output_dir, args, vault, case):
+    raw, encoding = read_csv_text(source)
+    if TOKEN.search(raw):
+        raise RedactError("INPUT_TOKEN 原文已含有效形式的占位符。")
+    _, column_names = scan_table(source, 0)
+    cells = []
+    try:
+        for row in csv.reader(raw.splitlines(), strict=True):
+            cells.extend(row)
+    except csv.Error:
+        cells = raw.splitlines()
+    text_args = SimpleNamespace(case=case, allow=None, deny=None, regex_only=args.regex_only,
+                                model=args.model, ollama_url=args.ollama_url)
+    kind, _, map_file = vault.config(text_args)
+    allow, deny = term_lists(text_args, vault, kind, map_file)
+    han_fragments = _unique_han_fragments(cells)
+    names = set(column_names) | deny | labeled_names(raw)
+    names.update(model_names(vault, text_args, "\n".join(han_fragments)))
+    usage = new_usage()
+    with vault.lock():
+        previous = vault.load(map_file, required=False)
+        mapping = Mapping(previous.entries if previous else None)
+        names.update(mapping_names(mapping))
+        names.difference_update(allow)
+        lengths = {len(name) for name in names}
+        redacted_lines = [
+            apply_spans(line, redact_edits(line, mapping, matching_names(line, names, lengths), allow, usage))
+            for line in raw.splitlines(keepends=True)
+        ]
+        redacted = "".join(redacted_lines)
+        dest = output_dir / _staged_clip_name("veil-safe", ".csv")
+        try:
+            with staged_file(output_dir) as temporary:
+                write_plain(temporary, redacted, encoding=encoding)
+                sync_file(temporary)
+                os.link(temporary, dest)
+            vault.save(map_file, mapping)
+        except Exception:
+            dest.unlink(missing_ok=True)
+            raise
+    return dest, usage_counts(usage)
+
+
+def redact_file_to_dir(source, output_dir, args, vault, case):
+    suffix = source.suffix.lower()
+    if suffix == ".xlsx":
+        return redact_xlsx_to_dir(source, output_dir, args, vault, case)
+    if suffix == ".csv":
+        return redact_csv_to_dir(source, output_dir, args, vault, case)
+    if suffix not in READ_DOC_TYPES:
+        raise RedactError("INPUT_FORMAT 快捷脱敏支持 .md、.txt、.docx、.ofd、.xlsx 和 .csv。")
+    doc_args = SimpleNamespace(input=source, case=case, regex_only=args.regex_only, allow=None, deny=None,
+                               model=args.model, ollama_url=args.ollama_url)
+    with redact_document(doc_args, vault, use_known_names=True) as document:
+        out_suffix = ".md" if suffix == ".ofd" else suffix
+        dest = output_dir / _staged_clip_name("veil-safe", out_suffix)
+        with staged_file(output_dir) as temporary:
+            if document.word:
+                document.word.write(temporary)
+            else:
+                write_plain(temporary, document.value, document.bom)
+            sync_file(temporary)
+            os.link(temporary, dest)
+        return dest, usage_counts(document.usage)
+
+
+def restore_file_to_dir(source, output_dir, mapping, allow_unmatched):
+    suffix = restore_file_type(source)
+    usage = new_usage()
+    package = None
+    encoding = None
+    bom = False
+    value = ""
+    if suffix == ".docx":
+        package = WordDocument(source)
+        for paragraph in package.paragraphs:
+            paragraph.apply(list(restore_edits(paragraph.text(), mapping, usage)))
+        combined = "\n\n".join(paragraph.text() for paragraph in package.paragraphs)
+        unmatched = remaining_tokens(combined)
+    elif suffix == ".xlsx":
+        package = XlsxDocument(source)
+        unmatched = package.restore(mapping, usage)
+    elif suffix == ".csv":
+        value, encoding = read_csv_text(source)
+        value = restore_text(value, mapping, usage)
+        unmatched = remaining_tokens(value)
+    else:
+        value, bom = read_plain(source)
+        value = restore_text(value, mapping, usage)
+        unmatched = remaining_tokens(value)
+    check_unmatched(unmatched, allow_unmatched)
+    dest = output_dir / _staged_clip_name("veil-restored", suffix)
+    with staged_file(output_dir) as temporary:
+        if package:
+            package.write(temporary)
+        else:
+            write_plain(temporary, value, bom, encoding=encoding)
+        sync_file(temporary)
+        os.link(temporary, dest)
+    return dest, usage_counts(usage), unmatched
+
+
+def clip_redact(args, vault):
+    if args.case is not None:
+        if not args.case.strip():
+            raise RedactError("CASE_ID 案件代号不能为空。")
+        case = args.case
+    else:
+        case = active_clip_case(vault, args.ttl_hours, create=True)
+    output_dir = check_clip_output_dir(args.to_dir, vault) if args.to_dir else None
+    total_counts = {key: 0 for key in ENTITY_KEYS}
+    created_files = []
+    text = ""
+    if args.inputs:
+        sources = [check_clip_input(path, vault) for path in args.inputs]
+        for source in sources:
+            if source.suffix.lower() not in (READ_DOC_TYPES | TABLE_TYPES):
+                raise RedactError("INPUT_FORMAT 快捷脱敏支持 .md、.txt、.docx、.ofd、.xlsx 和 .csv。")
+        if output_dir is not None:
+            try:
+                for source in sources:
+                    dest, counts = redact_file_to_dir(source, output_dir, args, vault, case)
+                    created_files.append(str(dest))
+                    for key in ENTITY_KEYS:
+                        total_counts[key] += counts.get(key, 0)
+            except Exception:
+                for path in created_files:
+                    Path(path).unlink(missing_ok=True)
+                raise
+        else:
+            parts = []
+            for source in sources:
+                part, counts = redact_file_for_clip(source, args, vault, case)
+                if part:
+                    parts.append(part)
+                for key in ENTITY_KEYS:
+                    total_counts[key] += counts.get(key, 0)
+            text = "\n\n---\n\n".join(parts)
+    else:
+        raw = sys.stdin.read()
+        text, total_counts = redact_plain_text(raw, args, vault, case)
+        if output_dir is not None:
+            dest = output_dir / _staged_clip_name("veil-safe", ".md")
+            with staged_file(output_dir) as temporary:
+                write_plain(temporary, text)
+                sync_file(temporary)
+                os.link(temporary, dest)
+            created_files.append(str(dest))
+    if args.json:
+        print(json.dumps({"mode": "redact", "text": text, "files": created_files, "case": case, "counts": total_counts,
+                          "total": sum(total_counts.values())}, ensure_ascii=False))
+    elif output_dir is not None:
+        print("\n".join(created_files))
+    else:
+        sys.stdout.write(text)
+    return {"counts": total_counts, "case": case, "audit_action": "clip_redact"}
+
+
+def clip_restore(args, vault):
+    if args.case is not None:
+        if not args.case.strip():
+            raise RedactError("CASE_ID 案件代号不能为空。")
+        case = args.case
+    else:
+        case = active_clip_case(vault, args.ttl_hours, create=False)
+    output_dir = check_clip_output_dir(args.to_dir, vault) if args.to_dir else None
+    _, _, map_file = vault.config(SimpleNamespace(case=case))
+    total_counts = {key: 0 for key in ENTITY_KEYS}
+    created_files = []
+    restored = ""
+    total_unmatched = 0
+    if args.inputs:
+        if output_dir is None:
+            raise RedactError("ARGUMENT 文件还原模式需要指定 --to-dir。")
+        sources = [check_clip_input(path, vault) for path in args.inputs]
+        for source in sources:
+            restore_file_type(source)
+        with vault.lock():
+            mapping = vault.load(map_file)
+            try:
+                for source in sources:
+                    dest, counts, unmatched = restore_file_to_dir(source, output_dir, mapping, args.allow_unmatched)
+                    created_files.append(str(dest))
+                    total_unmatched += unmatched
+                    for key in ENTITY_KEYS:
+                        total_counts[key] += counts.get(key, 0)
+            except Exception:
+                for path in created_files:
+                    Path(path).unlink(missing_ok=True)
+                raise
+    else:
+        raw = sys.stdin.read()
+        if not raw or not raw.strip():
+            raise RedactError("INPUT_EMPTY 输入内容为空。")
+        usage = new_usage()
+        with vault.lock():
+            mapping = vault.load(map_file)
+            restored = restore_text(raw, mapping, usage)
+        total_unmatched = remaining_tokens(restored)
+        check_unmatched(total_unmatched, args.allow_unmatched)
+        total_counts = usage_counts(usage)
+        if output_dir is not None:
+            dest = output_dir / _staged_clip_name("veil-restored", ".docx")
+            with staged_file(output_dir) as temporary:
+                write_simple_docx(temporary, restored)
+                sync_file(temporary)
+                os.link(temporary, dest)
+            created_files.append(str(dest))
+    if args.json:
+        print(json.dumps({"mode": "restore", "text": restored, "files": created_files, "case": case, "counts": total_counts,
+                          "total": sum(total_counts.values()), "unmatched": total_unmatched}, ensure_ascii=False))
+    elif output_dir is not None:
+        print("\n".join(created_files))
+    else:
+        sys.stdout.write(restored)
+    return {"counts": total_counts, "unmatched": total_unmatched, "case": case, "audit_action": "clip_restore"}
+
+
+def file_has_veil_token(path):
+    suffix = path.suffix.lower()
+    if suffix in TEXT_TYPES:
+        value, _ = read_plain(path)
+        return bool(TOKEN.search(value))
+    if suffix == ".csv":
+        value, _ = read_csv_text(path)
+        return bool(TOKEN.search(value))
+    if suffix == ".docx":
+        document = WordDocument(path)
+        return any(TOKEN.search(paragraph.text()) for paragraph in document.paragraphs)
+    if suffix == ".xlsx":
+        package = XlsxDocument(path)
+        return any(TOKEN.search(text) for text in package.iter_texts())
+    return False
+
+
+def clip_smart(args, vault):
+    if args.inputs:
+        sources = [check_clip_input(path, vault) for path in args.inputs]
+        for source in sources:
+            if source.suffix.lower() not in (READ_DOC_TYPES | TABLE_TYPES):
+                raise RedactError("INPUT_FORMAT 快捷脱敏支持 .md、.txt、.docx、.ofd、.xlsx 和 .csv。")
+        flags = [file_has_veil_token(source) for source in sources]
+        if any(flags) and not all(flags):
+            raise RedactError("MIXED_INPUT 同时包含已脱敏和未脱敏文件，请分开操作。")
+        if all(flags):
+            args._audit_action = "clip_restore"
+            restore_args = SimpleNamespace(
+                inputs=args.inputs, case=args.case, allow_unmatched=args.allow_unmatched,
+                ttl_hours=args.ttl_hours, to_dir=args.restore_to_dir or args.to_dir, json=args.json,
+            )
+            return clip_restore(restore_args, vault)
+        args._audit_action = "clip_redact"
+        redact_args = SimpleNamespace(
+            inputs=args.inputs, case=args.case, regex_only=args.regex_only,
+            sample_rows=args.sample_rows, ttl_hours=args.ttl_hours,
+            to_dir=args.redact_to_dir or args.to_dir, json=args.json,
+            model=args.model, ollama_url=args.ollama_url,
+        )
+        return clip_redact(redact_args, vault)
+
+    raw = sys.stdin.read()
+    if not raw or not raw.strip():
+        raise RedactError("INPUT_EMPTY 输入内容为空。")
+    if TOKEN.search(raw):
+        args._audit_action = "clip_restore"
+        if args.case is not None:
+            if not args.case.strip():
+                raise RedactError("CASE_ID 案件代号不能为空。")
+            case = args.case
+        else:
+            case = active_clip_case(vault, args.ttl_hours, create=False)
+        output_dir = check_clip_output_dir(args.restore_to_dir or args.to_dir, vault) if (args.restore_to_dir or args.to_dir) else None
+        _, _, map_file = vault.config(SimpleNamespace(case=case))
+        usage = new_usage()
+        with vault.lock():
+            mapping = vault.load(map_file)
+            restored = restore_text(raw, mapping, usage)
+        unmatched = remaining_tokens(restored)
+        check_unmatched(unmatched, args.allow_unmatched)
+        counts = usage_counts(usage)
+        created_files = []
+        if output_dir is not None:
+            dest = output_dir / _staged_clip_name("veil-restored", ".docx")
+            with staged_file(output_dir) as temporary:
+                write_simple_docx(temporary, restored)
+                sync_file(temporary)
+                os.link(temporary, dest)
+            created_files.append(str(dest))
+        if args.json:
+            print(json.dumps({"mode": "restore", "text": restored, "files": created_files, "case": case,
+                              "counts": counts, "total": sum(counts.values()), "unmatched": unmatched},
+                             ensure_ascii=False))
+        elif output_dir is not None:
+            print("\n".join(created_files))
+        else:
+            sys.stdout.write(restored)
+        return {"counts": counts, "unmatched": unmatched, "case": case, "audit_action": "clip_restore"}
+
+    args._audit_action = "clip_redact"
+    if args.case is not None:
+        if not args.case.strip():
+            raise RedactError("CASE_ID 案件代号不能为空。")
+        case = args.case
+    else:
+        case = active_clip_case(vault, args.ttl_hours, create=True)
+    output_dir = check_clip_output_dir(args.redact_to_dir or args.to_dir, vault) if (args.redact_to_dir or args.to_dir) else None
+    text, counts = redact_plain_text(raw, args, vault, case)
+    created_files = []
+    if output_dir is not None:
+        dest = output_dir / _staged_clip_name("veil-safe", ".md")
+        with staged_file(output_dir) as temporary:
+            write_plain(temporary, text)
+            sync_file(temporary)
+            os.link(temporary, dest)
+        created_files.append(str(dest))
+    if args.json:
+        print(json.dumps({"mode": "redact", "text": text, "files": created_files, "case": case,
+                          "counts": counts, "total": sum(counts.values())}, ensure_ascii=False))
+    elif output_dir is not None:
+        print("\n".join(created_files))
+    else:
+        sys.stdout.write(text)
+    return {"counts": counts, "case": case, "audit_action": "clip_redact"}
+
+
+def purge(args, vault):
+    with vault.lock():
+        if args.all_clip:
+            removed = purge_clip_cases(vault, ttl_hours=None)
+        elif args.expired_clip:
+            removed = purge_clip_cases(vault, ttl_hours=args.ttl_hours)
+        else:
+            if args.all_sessions:
+                files = list(vault.sessions.glob("*.json"))
+            else:
+                _, _, path = vault.config(args)
+                vault.check_parent(path)
+                files = [path]
+            removed = 0
+            for path in files:
+                try:
+                    path.unlink()
+                    removed += 1
+                except FileNotFoundError:
+                    continue
     print(f"purge OK removed={removed}")
 
 
@@ -1873,6 +2647,40 @@ def parser():
     table_cli.add_argument("--ollama-url", default=os.environ.get("OLLAMA_HOST") or DEFAULT_HOST)
     table_cli.set_defaults(handler=table)
 
+    clip_redact_cli = commands.add_parser("clip-redact")
+    clip_redact_cli.add_argument("inputs", nargs="*", type=Path)
+    model_options(clip_redact_cli)
+    clip_redact_cli.add_argument("--case")
+    clip_redact_cli.add_argument("--regex-only", action="store_true")
+    clip_redact_cli.add_argument("--sample-rows", type=int, default=CLIP_SAMPLE_ROWS)
+    clip_redact_cli.add_argument("--ttl-hours", type=float, default=DEFAULT_CLIP_TTL_HOURS)
+    clip_redact_cli.add_argument("--to-dir", type=Path)
+    clip_redact_cli.add_argument("--json", action="store_true")
+    clip_redact_cli.set_defaults(handler=clip_redact)
+
+    clip_restore_cli = commands.add_parser("clip-restore")
+    clip_restore_cli.add_argument("inputs", nargs="*", type=Path)
+    clip_restore_cli.add_argument("--case")
+    clip_restore_cli.add_argument("--allow-unmatched", action="store_true")
+    clip_restore_cli.add_argument("--ttl-hours", type=float, default=DEFAULT_CLIP_TTL_HOURS)
+    clip_restore_cli.add_argument("--to-dir", type=Path)
+    clip_restore_cli.add_argument("--json", action="store_true")
+    clip_restore_cli.set_defaults(handler=clip_restore)
+
+    clip_smart_cli = commands.add_parser("clip-smart")
+    clip_smart_cli.add_argument("inputs", nargs="*", type=Path)
+    model_options(clip_smart_cli)
+    clip_smart_cli.add_argument("--case")
+    clip_smart_cli.add_argument("--regex-only", action="store_true")
+    clip_smart_cli.add_argument("--sample-rows", type=int, default=CLIP_SAMPLE_ROWS)
+    clip_smart_cli.add_argument("--ttl-hours", type=float, default=DEFAULT_CLIP_TTL_HOURS)
+    clip_smart_cli.add_argument("--allow-unmatched", action="store_true")
+    clip_smart_cli.add_argument("--to-dir", type=Path)
+    clip_smart_cli.add_argument("--redact-to-dir", type=Path)
+    clip_smart_cli.add_argument("--restore-to-dir", type=Path)
+    clip_smart_cli.add_argument("--json", action="store_true")
+    clip_smart_cli.set_defaults(handler=clip_smart)
+
     for command, handler in (("restore", restore), ("purge", purge), ("inspect", inspect)):
         sub = restore_cli if command == "restore" else commands.add_parser(command)
         scope = sub.add_mutually_exclusive_group(required=True)
@@ -1880,6 +2688,9 @@ def parser():
         scope.add_argument("--session")
         if command == "purge":
             scope.add_argument("--all-sessions", action="store_true")
+            scope.add_argument("--all-clip", action="store_true")
+            scope.add_argument("--expired-clip", action="store_true")
+            sub.add_argument("--ttl-hours", type=float, default=DEFAULT_CLIP_TTL_HOURS)
         sub.set_defaults(handler=handler)
     return cli
 
@@ -1909,6 +2720,12 @@ def main(argv=None):
     finally:
         if args is not None and args.command in {"redact", "restore", "table"}:
             audit_log("cli", args.command, args.case, args.input, started, result, error, vault)
+        elif args is not None and args.command in {"clip-redact", "clip-restore", "clip-smart"}:
+            clip_case = (result or {}).get("case") or args.case or "clip"
+            clip_inputs = getattr(args, "inputs", None) or []
+            clip_path = clip_inputs[0] if len(clip_inputs) == 1 else None
+            action_name = (result or {}).get("audit_action") or getattr(args, "_audit_action", None) or args.command.replace("-", "_")
+            audit_log("quick", action_name, clip_case, clip_path, started, result, error, vault)
     print(str(error), file=sys.stderr)
     return 1
 
