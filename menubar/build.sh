@@ -29,8 +29,17 @@ candidate="$stage/Veil.app"
     -module-cache-path "$stage/cache" \
     "$source_dir/Audit.swift" "$source_dir/Runtime.swift" "$source_dir/QuickActions.swift" \
     "$source_dir/Dashboard.swift" "$source_dir/VeilApp.swift" -o "$candidate/Contents/MacOS/Veil"
-/usr/bin/codesign --force --deep --sign - "$candidate"
+sign_identity="${VEIL_CODESIGN_IDENTITY:-}"
+if [[ -z "$sign_identity" ]]; then
+    if /usr/bin/security find-identity -v -p codesigning 2>/dev/null | /usr/bin/grep -Fq '"Veil Local Signing"'; then
+        sign_identity="Veil Local Signing"
+    else
+        sign_identity="-"
+    fi
+fi
+/usr/bin/codesign --force --deep --sign "$sign_identity" "$candidate"
 /usr/bin/codesign --verify --deep --strict "$candidate"
+printf 'Signed with %s\n' "$sign_identity"
 test "$(/usr/bin/lipo -archs "$candidate/Contents/MacOS/Veil")" = arm64
 
 if [[ -e "$app" || -L "$app" ]]; then
