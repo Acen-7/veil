@@ -51,6 +51,8 @@ veil-redact redact notes.md --case demo -o notes.safe.md
 veil-redact table contacts.xlsx --case demo --sample-rows 5
 veil-redact restore notes.safe.md --case demo -o notes.restored.md
 veil-redact restore report.safe.xlsx --case demo -o report.restored.xlsx
+printf 'Name: Alice 13800138000' | veil-redact clip-redact | veil-redact clip-restore
+veil-redact purge --all-clip
 ```
 
 For Word, run `veil-redact redact draft.docx --case demo -o draft.safe.md`, keep the paragraph anchors while editing, and run `veil-redact restore draft.safe.md --case demo --template draft.docx -o draft.restored.docx`. Use `veil-redact --help` for session, inspection, and purge commands. The local `inspect` command displays plaintext mappings. Use it in a private terminal.
@@ -86,7 +88,16 @@ bash scripts/install.sh --with-menubar
 open "$HOME/Applications/Veil.app"
 ```
 
-The shield shows local Ollama and model status, operation counts, and recent audit activity. When redaction or restoration runs in the background, the shield briefly switches to a live entity counter (blue for redaction, green for restoration) that accumulates consecutive operations within 6 seconds and fades back after idle. Click outside the panel or press Esc to dismiss it. To build just the app, run `bash menubar/build.sh`. Set `INSTALL_DIR` to change the app destination. With `--install-launchagent`, the build also writes `~/Library/LaunchAgents/dev.veil.app.plist` with the current `VEIL_HOME` when set. The installer generates the same file in menu bar mode. The agent is available at the next login.
+The shield shows local Ollama and model status, operation counts, and recent audit activity, with a live shield animation during background operations. Click outside the panel or press Esc to dismiss it.
+
+- **Single smart shortcut (`⌥V` same-type auto redact / restore paste)**: Regular `⌘C` / `⌘V` stays untouched. Pressing **`⌥V`** inspects the clipboard automatically:
+  - **Copied text**: Auto-redacts or auto-restores as text (wiping restored plaintext immediately after paste; packaging as `.md` or `.docx` when pasting into Finder).
+  - **Copied files (`.docx`/`.xlsx`/`.csv`/`.md`/`.txt`/`.ofd`)**: Always pastes complete files in their original format across web chats, Mail/WeChat, and Finder (full in-place `.docx`/`.xlsx`/`.csv` redaction and restoration preserving styles, formulas, and encodings, with anonymized filenames).
+  - **Safety guards**: Redacted output stays in a transient clipboard for 60 seconds; pressing `⌥V` again within 60 seconds re-pastes the redacted copy without ever restoring. Missing maps or corrupted placeholders fail closed. Automatic paste simulation requires granting macOS Accessibility permission to `Veil.app`.
+- **Finder Quick Action**: `menubar/build.sh` installs `~/Library/Services/Veil 脱敏并复制.workflow` for right-clicking supported files in Finder without Accessibility permissions to copy a complete redacted document to the clipboard.
+- **Temporary maps**: Quick redactions share a `clip-*` temporary case that expires automatically after 24 hours and can be cleared anytime from the popover or `veil-redact purge --all-clip`.
+
+To build just the app, run `bash menubar/build.sh`. Set `INSTALL_DIR` to change the app destination. With `--install-launchagent`, the build also writes `~/Library/LaunchAgents/dev.veil.app.plist` with the current `VEIL_HOME` when set. The installer generates the same file in menu bar mode. The agent is available at the next login.
 
 ## Security boundaries
 

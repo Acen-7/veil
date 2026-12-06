@@ -255,6 +255,7 @@ private final class ShieldActivityView: NSView {
 @MainActor
 final class Veil: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let model = DashboardModel()
+    private let quick = QuickActionController()
     private let popover = NSPopover()
     private var statusItem: NSStatusItem?
     private let activityView = ShieldActivityView(frame: .zero)
@@ -294,16 +295,24 @@ final class Veil: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
         popover.behavior = .transient
         popover.delegate = self
-        let host = NSHostingController(rootView: Dashboard(model: model))
+        let host = NSHostingController(rootView: Dashboard(model: model, quick: quick))
         host.sizingOptions = [.preferredContentSize]
         popover.contentViewController = host
-        popover.contentSize = NSSize(width: 360, height: 461)
+        popover.contentSize = NSSize(width: 360, height: 500)
 
         model.onOllamaChange = { [weak self] state in self?.setIcon(state) }
         model.onBadgeChange = { [weak self] badge in self?.setBadge(badge) }
+        quick.onVaultMutation = { [weak self] in self?.model.refresh() }
         setIcon(.checking)
         model.startMonitoring()
         model.setVisible(false)
+        quick.start()
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        for url in urls {
+            quick.handleIncomingURL(url)
+        }
     }
 
     private lazy var sleepingShieldImage: NSImage = {
@@ -420,7 +429,20 @@ final class Veil: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     @objc private func togglePopover(_ sender: NSStatusBarButton) {
         if NSApp.currentEvent?.type == .rightMouseUp {
             popover.performClose(nil)
+            quick.refreshPermissionStatus()
             let menu = NSMenu()
+            let restore = menu.addItem(withTitle: "还原剪贴板", action: #selector(menuRestoreClipboard), keyEquivalent: "")
+            restore.target = self
+            let purge = menu.addItem(withTitle: "清空临时映射", action: #selector(menuPurgeTemp), keyEquivalent: "")
+            purge.target = self
+            menu.addItem(.separator())
+            let hotkeys = menu.addItem(withTitle: "全局快捷键 (⌥V 智能脱敏/还原)", action: #selector(menuToggleHotkeys), keyEquivalent: "")
+            hotkeys.target = self
+            hotkeys.state = quick.hotkeysEnabled ? .on : .off
+            let accessTitle = quick.accessibilityTrusted ? "辅助功能权限：已授权" : "开启辅助功能权限…"
+            let access = menu.addItem(withTitle: accessTitle, action: #selector(menuOpenAccessibility), keyEquivalent: "")
+            access.target = self
+            menu.addItem(.separator())
             let quit = menu.addItem(withTitle: "退出", action: #selector(NSApplication.terminate(_:)),
                                     keyEquivalent: "q")
             quit.target = NSApp
@@ -428,10 +450,27 @@ final class Veil: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         } else if popover.isShown {
             closePopover(sender)
         } else {
+            quick.refreshPermissionStatus()
             popover.show(relativeTo: sender.bounds, of: sender, preferredEdge: .minY)
             NSApp.activate(ignoringOtherApps: true)
             popover.contentViewController?.view.window?.makeKey()
         }
+    }
+
+    @objc private func menuRestoreClipboard() {
+        quick.restoreClipboardOnly()
+    }
+
+    @objc private func menuPurgeTemp() {
+        quick.purgeAllTempMappings()
+    }
+
+    @objc private func menuToggleHotkeys() {
+        quick.hotkeysEnabled.toggle()
+    }
+
+    @objc private func menuOpenAccessibility() {
+        quick.requestAccessibilityPermission()
     }
 
     private func closePopover(_ sender: Any? = nil) {
@@ -504,6 +543,7 @@ final class Veil: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         removeDismissMonitors()
+        quick.stop()
         model.stopMonitoring()
     }
 }

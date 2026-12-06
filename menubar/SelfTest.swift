@@ -197,5 +197,39 @@ struct SelfTest {
         let created = await freshTailer.poll()
         precondition(created.count == 1 && created[0].kind == .redact && created[0].counts.total == 2)
         print("PASS AuditTailer baseline, partial lines, incremental append, atomic rotation and fresh creation")
+
+        // Quick action channel, temp dictionary count, token detection and veil:// URL validation.
+        let quickRoot = root.appendingPathComponent("quick-test", isDirectory: true)
+        try fm.createDirectory(at: quickRoot.appendingPathComponent("cases/clip-20261206-aaaa"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: quickRoot.appendingPathComponent("cases/formal-case"), withIntermediateDirectories: true)
+        try Data("{}".utf8).write(to: quickRoot.appendingPathComponent("cases/clip-20261206-aaaa/map.json"))
+        try Data("{}".utf8).write(to: quickRoot.appendingPathComponent("cases/formal-case/map.json"))
+        let quickAudit = """
+        {"ts":"2026-12-06T12:00:00+08:00","channel":"quick","action":"clip_redact","format":".docx","counts":{"NAME":2,"PHONE":1},"duration_ms":95,"status":"ok"}
+        {"ts":"2026-12-06T12:01:00+08:00","channel":"quick","action":"clip_restore","counts":{"NAME":2,"PHONE":1},"duration_ms":12,"status":"ok"}
+        """
+        try Data((quickAudit + "\n").utf8).write(to: quickRoot.appendingPathComponent("audit.jsonl"))
+        let quickReader = VaultReader(root: quickRoot)
+        let quickSnap = await quickReader.snapshot(now: ISO8601DateFormatter().date(from: "2026-12-06T12:30:00+08:00")!, calendar: calendar)
+        precondition(quickSnap.dictionaries == 2 && quickSnap.tempDictionaries == 1)
+        precondition(quickSnap.all.channels[.quick]?.calls == 2 && quickSnap.all.channels[.quick]?.entities == 6)
+        precondition(quickSnap.all.recent.first?.action == "快捷还原" && quickSnap.all.recent.first?.kind == .restore)
+        precondition(quickSnap.all.recent.last?.action == "快捷脱敏" && quickSnap.all.recent.last?.kind == .redact)
+
+        precondition(QuickActionSupport.containsVeilToken("联系 <<NAME_01>> 和 <<PHONE_02>>"))
+        precondition(!QuickActionSupport.containsVeilToken("普通正文，没有占位符"))
+        precondition(QuickActionSupport.isSupportedFile(URL(fileURLWithPath: "/tmp/a.docx")))
+        precondition(QuickActionSupport.isSupportedFile(URL(fileURLWithPath: "/tmp/a.XLSX")))
+        precondition(!QuickActionSupport.isSupportedFile(URL(fileURLWithPath: "/tmp/a.png")))
+        precondition(QuickActionSupport.isRestorableFile(URL(fileURLWithPath: "/tmp/a.docx")))
+        precondition(QuickActionSupport.isRestorableFile(URL(fileURLWithPath: "/tmp/a.xlsx")))
+        precondition(!QuickActionSupport.isRestorableFile(URL(fileURLWithPath: "/tmp/a.ofd")))
+
+        let validURL = URL(string: "veil://redact?file=%2Ftmp%2F%E6%B5%8B%E8%AF%95.docx&file=%2Ftmp%2Flist.csv&file=relative.txt")!
+        let parsed = QuickActionSupport.parseRedactURLs(from: validURL)
+        precondition(parsed.map(\.path) == ["/tmp/测试.docx", "/tmp/list.csv"])
+        precondition(QuickActionSupport.parseRedactURLs(from: URL(string: "https://example.com/?file=/tmp/a.txt")!).isEmpty)
+        precondition(QuickActionSupport.parseRedactURLs(from: URL(string: "veil://other?file=/tmp/a.txt")!).isEmpty)
+        print("PASS quick channel audit, temp dictionary count, token detection and veil:// URL parsing")
     }
 }

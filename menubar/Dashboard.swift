@@ -8,6 +8,7 @@ struct Dashboard: View {
     }
 
     @ObservedObject var model: DashboardModel
+    @ObservedObject var quick: QuickActionController
     @State private var range = AuditRange.today
     @State private var detail = Detail.events
 
@@ -15,6 +16,7 @@ struct Dashboard: View {
         let summary = model.snapshot[range]
         VStack(spacing: 9) {
             header
+            quickStrip
             Picker("统计范围", selection: $range) {
                 ForEach(AuditRange.allCases, id: \.self) { Text($0.rawValue).tag($0) }
             }
@@ -77,6 +79,71 @@ struct Dashboard: View {
                 .disabled(model.refreshing)
                 .accessibilityLabel("刷新")
                 .help("立即刷新")
+        }
+    }
+
+    private var quickStrip: some View {
+        HStack(spacing: 5) {
+            Button {
+                quick.hotkeysEnabled.toggle()
+            } label: {
+                HStack(spacing: 4) {
+                    Circle()
+                        .fill(quick.hotkeysEnabled ? (quick.accessibilityTrusted ? Color.green : Color.orange) : Color.secondary.opacity(0.4))
+                        .frame(width: 5, height: 5)
+                    Text("⌥V 智能脱敏/还原")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 7)
+                .padding(.vertical, 4)
+                .background(.primary.opacity(0.055), in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .fixedSize(horizontal: true, vertical: false)
+            .help(quick.hotkeysEnabled ? "点击暂停全局快捷键（⌘C 照常复制，⌥V 自动识别脱敏或还原粘贴）" : "点击开启全局快捷键")
+
+            if quick.hotkeysEnabled && !quick.accessibilityTrusted {
+                Button("授权权限") {
+                    quick.requestAccessibilityPermission()
+                }
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(.orange)
+                .lineLimit(1)
+                .buttonStyle(.plain)
+                .fixedSize(horizontal: true, vertical: false)
+                .help("⌥V 自动粘贴需要系统辅助功能权限")
+            }
+
+            Spacer(minLength: 4)
+
+            Button {
+                quick.restoreClipboardOnly()
+            } label: {
+                Text("还原剪贴板")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .lineLimit(1)
+            }
+            .buttonStyle(.borderless)
+            .fixedSize(horizontal: true, vertical: false)
+            .disabled(quick.isBusy)
+            .help("将剪贴板中的占位符或脱敏文档还原为明文")
+
+            if model.snapshot.tempDictionaries > 0 {
+                Button {
+                    quick.purgeAllTempMappings()
+                } label: {
+                    Text("清临时(\(model.snapshot.tempDictionaries))")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                        .lineLimit(1)
+                }
+                .buttonStyle(.borderless)
+                .fixedSize(horizontal: true, vertical: false)
+                .disabled(quick.isBusy)
+                .help("立即清空所有 24 小时临时脱敏映射")
+            }
         }
     }
 
@@ -233,13 +300,16 @@ struct Dashboard: View {
     private func distribution(_ summary: AuditSummary) -> some View {
         let mcp = summary.channels[.mcp, default: Activity()]
         let cli = summary.channels[.cli, default: Activity()]
-        let total = Double(mcp.calls) + Double(cli.calls)
+        let quickChannel = summary.channels[.quick, default: Activity()]
+        let total = Double(mcp.calls + cli.calls + quickChannel.calls)
         return VStack(alignment: .leading, spacing: 6) {
             Text("调用通道").fontWeight(.semibold)
             stackedBar([(.blue, total > 0 ? Double(mcp.calls) / total : 0),
-                        (.teal, total > 0 ? Double(cli.calls) / total : 0)])
+                        (.teal, total > 0 ? Double(cli.calls) / total : 0),
+                        (.purple, total > 0 ? Double(quickChannel.calls) / total : 0)])
             activityRow(Channel.mcp.label, activity: mcp, color: .blue)
             activityRow(Channel.cli.label, activity: cli, color: .teal)
+            activityRow(Channel.quick.label, activity: quickChannel, color: .purple)
             Divider()
             Text("文件格式").fontWeight(.semibold)
             if summary.formats.isEmpty {

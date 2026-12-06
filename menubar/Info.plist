@@ -20,5 +20,18 @@
     <true/>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeRole</key>
+            <string>Viewer</string>
+            <key>CFBundleURLName</key>
+            <string>dev.veil.app.url</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>veil</string>
+            </array>
+        </dict>
+    </array>
 </dict>
 </plist>

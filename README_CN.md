@@ -51,6 +51,8 @@ veil-redact redact notes.md --case demo -o notes.safe.md
 veil-redact table contacts.xlsx --case demo --sample-rows 5
 veil-redact restore notes.safe.md --case demo -o notes.restored.md
 veil-redact restore report.safe.xlsx --case demo -o report.restored.xlsx
+printf '联系人：张三 13800138000' | veil-redact clip-redact | veil-redact clip-restore
+veil-redact purge --all-clip
 ```
 
 Word 文件可用 `veil-redact redact draft.docx --case demo -o draft.safe.md` 导出带锚点的脱敏 Markdown。编辑时保留锚点，再用 `veil-redact restore draft.safe.md --case demo --template draft.docx -o draft.restored.docx` 还原为新文档。会话、查看映射和清理命令见 `veil-redact --help`。本地 `inspect` 会显示明文映射，请在私有终端中使用。
@@ -86,7 +88,16 @@ bash scripts/install.sh --with-menubar
 open "$HOME/Applications/Veil.app"
 ```
 
-盾牌图标显示本机 Ollama 和模型状态、操作计数与近期审计活动。后台触发脱敏或还原时，盾牌会短暂切换为白底实时实体计数（脱敏蓝色、还原绿色），6 秒内连续操作自动叠加，空闲后淡出归零。点击面板外或按 Esc 可收起面板。单独编译可运行 `bash menubar/build.sh`，用 `INSTALL_DIR` 更改安装位置。传入 `--install-launchagent` 时，构建脚本生成 `~/Library/LaunchAgents/dev.veil.app.plist`，并写入当前已设置的 `VEIL_HOME`。一键安装的状态栏模式也会生成该文件，登录项于下次登录时生效。
+盾牌图标显示本机 Ollama 和模型状态、操作计数与近期审计活动。后台触发脱敏或还原时，盾牌会展示实时律动动画，空闲后淡出恢复。点击面板外或按 Esc 可收起面板。
+
+- **单键智能快捷键（`⌘C` 照常复制，`⌥V` 复制什么类型就粘贴什么类型）**：日常 `⌘C`/`⌘V` 完全不受影响。按 **`⌥V`** 时 Veil 自动识别剪贴板内容：
+  - **复制文字**：未脱敏自动脱敏粘贴，含占位符自动还原粘贴（贴完即清剪贴板明文；在 Finder 中则自动存为 `.md` 或 Word `.docx` 文档）。
+  - **复制文件（`.docx`/`.xlsx`/`.csv`/`.md`/`.txt`/`.ofd`）**：无论贴进网页 AI、微信/邮件还是 Finder，一律输出并粘贴**完整原格式文档**（`.docx`/`.xlsx`/`.csv` 全量整表脱敏与还原，保留样式、公式与编码，文件名自动去敏）。
+  - **防误操作**：脱敏内容在剪贴板标记 `TransientType` 并保留 60 秒（60 秒内连按 `⌥V` 仅重复贴脱敏版，绝不误还原）；临时映射过期或存在损坏占位符时严格拦截不粘贴。自动粘贴需在「系统设置 → 隐私与安全性 → 辅助功能」中勾选 `Veil`。
+- **Finder 右键快速操作**：构建脚本会自动安装 `~/Library/Services/Veil 脱敏并复制.workflow`，在 Finder 中右键 `.md`/`.txt`/`.docx`/`.ofd`/`.xlsx`/`.csv` 文件 → **快速操作 → Veil 脱敏并复制** 即可零权限生成完整脱敏文档并复制到剪贴板。
+- **临时映射自动清理**：快捷键与右键操作共用 `clip-*` 临时映射，默认保留 24 小时后自动销毁，也可在面板或右键菜单一键清空，或使用面板中的「还原剪贴板」免权限还原。
+
+单独编译可运行 `bash menubar/build.sh`，用 `INSTALL_DIR` 更改安装位置。传入 `--install-launchagent` 时，构建脚本生成 `~/Library/LaunchAgents/dev.veil.app.plist`，并写入当前已设置的 `VEIL_HOME`。一键安装的状态栏模式也会生成该文件，登录项于下次登录时生效。
 
 ## 安全边界
 

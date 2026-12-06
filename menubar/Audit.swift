@@ -37,8 +37,14 @@ enum AuditRange: String, CaseIterable, Sendable {
 }
 
 enum Channel: String, CaseIterable, Sendable {
-    case mcp, cli
-    var label: String { self == .mcp ? "MCP 自动" : "CLI 命令" }
+    case mcp, cli, quick
+    var label: String {
+        switch self {
+        case .mcp: "MCP 自动"
+        case .cli: "CLI 命令"
+        case .quick: "快捷脱敏"
+        }
+    }
 }
 
 enum AuditResult: Sendable {
@@ -132,6 +138,8 @@ enum AuditParser {
         case "read_redacted", "redact", "cli_redact": ("文档脱敏", .redact)
         case "write_restored", "restore", "cli_restore": ("本地还原", .restore)
         case "inspect_table_redacted", "sample_table", "cli_sample", "cli_sample_table", "table": ("表格采样", .redact)
+        case "clip_redact", "quick_redact": ("快捷脱敏", .redact)
+        case "clip_restore", "quick_restore": ("快捷还原", .restore)
         default: ("其他操作", .other)
         }
     }
@@ -210,6 +218,7 @@ struct VaultSnapshot: Sendable {
     var all = AuditSummary()
     var dailySeries: [DailyActivity] = []
     var dictionaries = 0
+    var tempDictionaries = 0
 
     subscript(_ range: AuditRange) -> AuditSummary {
         switch range {
@@ -245,9 +254,11 @@ actor VaultReader {
 
     func snapshot(now: Date = .now, calendar: Calendar = .current) -> VaultSnapshot {
         readAuditIfChanged()
-        let cases = children(of: root.appendingPathComponent("cases")).filter {
+        let caseDirs = children(of: root.appendingPathComponent("cases")).filter {
             isDirectory($0) && isRegularFile($0.appendingPathComponent("map.json"))
-        }.count
+        }
+        let cases = caseDirs.count
+        let tempCases = caseDirs.filter { $0.lastPathComponent.hasPrefix("clip-") }.count
         let sessions = children(of: root.appendingPathComponent("sessions")).filter {
             $0.pathExtension == "json" && isRegularFile($0)
         }.count
@@ -268,7 +279,8 @@ actor VaultReader {
         }
         return VaultSnapshot(today: AuditSummary(week.filter { $0.date >= today }),
                              last7Days: AuditSummary(week), all: AuditSummary(events),
-                             dailySeries: dailySeries, dictionaries: cases + sessions)
+                             dailySeries: dailySeries, dictionaries: cases + sessions,
+                             tempDictionaries: tempCases)
     }
 
     private func readAuditIfChanged() {
@@ -619,5 +631,37 @@ actor AuditTailer {
             }
         }
         return nil
+    }
+}
+
+enum QuickActionSupport {
+    static let supportedExtensions: Set<String> = ["md", "txt", "docx", "ofd", "xlsx", "csv"]
+    static let restorableExtensions: Set<String> = ["md", "txt", "csv", "docx", "xlsx"]
+    private static let tokenPattern = try! NSRegularExpression(pattern: #"<<(?:NAME|ID|PHONE)_[0-9]{2,}>>"#)
+
+    static func containsVeilToken(_ text: String) -> Bool {
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        return tokenPattern.firstMatch(in: text, options: [], range: range) != nil
+    }
+
+    static func isSupportedFile(_ url: URL) -> Bool {
+        url.isFileURL && supportedExtensions.contains(url.pathExtension.lowercased())
+    }
+
+    static func isRestorableFile(_ url: URL) -> Bool {
+        url.isFileURL && restorableExtensions.contains(url.pathExtension.lowercased())
+    }
+
+    static func parseRedactURLs(from url: URL) -> [URL] {
+        guard url.scheme?.lowercased() == "veil",
+              url.host?.lowercased() == "redact",
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let items = components.queryItems else { return [] }
+        return items.compactMap { item in
+            guard item.name == "file", let path = item.value, path.hasPrefix("/"), !path.contains("\0") else {
+                return nil
+            }
+            return URL(fileURLWithPath: path)
+        }
     }
 }
