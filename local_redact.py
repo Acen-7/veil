@@ -103,6 +103,52 @@ class EntityRule:
     key: str
     pattern: re.Pattern = None
     validator: object = bool
+    group: int = 0
+
+
+_ADDRESS_ANCHOR = (
+    r"(?<=[\u3400-\u9fff])(?:自治区|自治州|街道|大道|社区|小区|园区|花园|公寓|大厦|广场|中心|"
+    r"市场|网点|分部|驿站|站点|省|市|区|县|镇|乡|路|街|道|巷|弄|苑|村|组|站)"
+)
+_ADDRESS_SPACE = r"[ \t\u00a0\u3000]*"
+_ADDRESS_SEGMENT = r"(?:[东西南北中上下]|[0-9０-９一二三四五六七八九十]{1,3})段"
+_ADDRESS_CONTEXT = re.compile(rf"{_ADDRESS_ANCHOR}(?:{_ADDRESS_SEGMENT})?")
+_ADDRESS_NUMBER = r"[0-9０-９]{1,8}"
+_ADDRESS_MARKED = (
+    rf"(?:负|地下)?(?:[A-Za-zＡ-Ｚａ-ｚ]{{0,2}}{_ADDRESS_NUMBER}|[A-Za-zＡ-Ｚａ-ｚ]{{1,2}}|"
+    r"[零〇一二三四五六七八九十百千两甲乙丙丁]{1,8})"
+    rf"(?:[-－‐‑–—之]{_ADDRESS_NUMBER})?{_ADDRESS_SPACE}"
+    r"(?:号楼|号院|楼栋|单元|栋|幢|座|梯|楼|层|室|房|户|号)"
+)
+ADDRESS_DETAIL = re.compile(
+    rf"{_ADDRESS_CONTEXT.pattern}{_ADDRESS_SPACE}"
+    rf"({_ADDRESS_MARKED}(?:{_ADDRESS_SPACE}(?:(?:附|[-－‐‑–—/／]){_ADDRESS_SPACE})?{_ADDRESS_MARKED})*"
+    rf"(?:{_ADDRESS_SPACE}(?:(?:附|[-－‐‑–—/／]){_ADDRESS_SPACE})?{_ADDRESS_NUMBER}"
+    rf"(?:[-－‐‑–—/／]{_ADDRESS_NUMBER})*(?![\dA-Za-zＡ-Ｚａ-ｚ]))?)"
+)
+_ADDRESS_COMPONENT = re.compile(_ADDRESS_MARKED)
+_BARE_REGION = re.compile(
+    r"(?:北京|天津|上海|重庆|河北|山西|辽宁|吉林|黑龙江|江苏|浙江|安徽|福建|江西|山东|河南|湖北|"
+    r"湖南|广东|海南|四川|贵州|云南|陕西|甘肃|青海|台湾|内蒙古|广西|西藏|宁夏|新疆|香港|澳门)"
+    r"(?:[\u3400-\u9fff]{2,3})?"
+)
+
+
+def address_detail_offset(value, without_identifiers):
+    """Return the start of the private suffix, or zero for an unrecognized address."""
+    if match := ADDRESS_DETAIL.search(value):
+        start = match.start(1)
+        coarse = without_identifiers[:start]
+    else:
+        start = len(value)
+        coarse = without_identifiers
+    if _ADDRESS_COMPONENT.search(coarse):
+        return 0
+    if _BARE_REGION.fullmatch(coarse.strip()):
+        return start
+    if _ADDRESS_CONTEXT.search(coarse) and not re.search(r"\d", _ADDRESS_CONTEXT.sub("", coarse)):
+        return start
+    return 0
 
 
 # Name candidates come from structured fields, Ollama and local term lists.
@@ -110,6 +156,7 @@ ENTITY_RULES = (
     EntityRule("ID", re.compile(r"(?<![A-Za-zＡ-Ｚａ-ｚ\d])(?:[0-9０-９]{17}[0-9０-９XxＸｘ]|[0-9０-９]{15})(?![A-Za-zＡ-Ｚａ-ｚ\d])"), valid_id),
     EntityRule("PHONE", re.compile(r"(?<!\d)[1１][3-9３-９][0-9０-９][ \u00a0\u3000\-‑–]?[0-9０-９]{4}[ \u00a0\u3000\-‑–]?[0-9０-９]{4}(?!\d)")),
     EntityRule("NAME"),
+    EntityRule("ADDR", ADDRESS_DETAIL, group=1),
 )
 ENTITY_KEYS = tuple(rule.key for rule in ENTITY_RULES)
 TOKEN = re.compile(r"<<(" + "|".join(ENTITY_KEYS) + r")_([0-9]{2,})>>")
@@ -141,8 +188,9 @@ def entity_spans(value, names, allow):
                 yield start, end, rule.key
         else:
             for match in rule.pattern.finditer(value):
-                if rule.validator(match.group()):
-                    yield match.start(), match.end(), rule.key
+                if rule.validator(match.group(rule.group)):
+                    start, end = match.span(rule.group)
+                    yield start, end, rule.key
 
 
 def chosen_spans(value, names, allow):
@@ -443,7 +491,7 @@ def audit_log(channel, action, case, path, started, result=None, error=None, vau
     entry = {
         "ts": datetime.now().astimezone().isoformat(timespec="seconds"),
         "channel": channel, "action": action, "case": identifier, "format": suffix,
-        "counts": {key: counts.get(key, 0) for key in ("NAME", "ID", "PHONE")},
+        "counts": {key: counts.get(key, 0) for key in ENTITY_KEYS},
         "unmatched": error.count if isinstance(error, UnmatchedError) else result.get("unmatched", 0),
         "duration_ms": (monotonic_ns() - started) // 1_000_000,
         "status": status, "error_code": code,

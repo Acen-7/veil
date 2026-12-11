@@ -213,16 +213,16 @@ class CLITests(unittest.TestCase):
         alias = entries[-1]["case"]
         self.assertRegex(alias, r"^case-[0-9a-f]{24}$")
         base = {"channel": "cli", "case": "session", "format": ".txt", "unmatched": 0,
-                "counts": {"NAME": 1, "ID": 1, "PHONE": 1}, "status": "ok", "error_code": ""}
+                "counts": {"ADDR": 0, "NAME": 1, "ID": 1, "PHONE": 1}, "status": "ok", "error_code": ""}
         self.assertEqual(entries, [
             {**base, "action": "redact"},
             {**base, "action": "restore", "unmatched": 1, "status": "blocked", "error_code": "UNMATCHED",
-             "counts": {"NAME": 0, "ID": 0, "PHONE": 0}},
+             "counts": {"ADDR": 0, "NAME": 0, "ID": 0, "PHONE": 0}},
             {**base, "action": "restore", "unmatched": 1},
             {**base, "action": "table", "case": "case-01", "format": ".csv",
-             "counts": {"NAME": 2, "ID": 1, "PHONE": 1}},
+             "counts": {"ADDR": 0, "NAME": 2, "ID": 1, "PHONE": 1}},
             {**base, "action": "table", "case": alias, "format": ".csv",
-             "counts": {"NAME": 2, "ID": 0, "PHONE": 0}},
+             "counts": {"ADDR": 0, "NAME": 2, "ID": 0, "PHONE": 0}},
         ])
 
     def test_audit_rotates_to_the_latest_2000_lines(self):
@@ -478,7 +478,7 @@ class CLITests(unittest.TestCase):
         session = re.search(r"session=([0-9a-f]{32})", report)[1]
         safe = self.root / "source.safe.txt"
         for invalid in ("<<NAME_99>>", "<<PHONE_01>", "<PHONE_98>>", "NAME_97", "&LT;&LT;ALIEN_01&gt;&gt;",
-                        "<<XXXX_01>>", "<<PHONE_\n01>>"):
+                        "<<XXXX_01>>", "ADDR_99", "<<ADDR_99>>", "<<PHONE_\n01>>"):
             with self.subTest(invalid=invalid):
                 safe.write_text("<<PHONE_01>> " + invalid, encoding="utf-8")
                 _, err = self.execute("restore", safe, "--session", session, expected=1)
@@ -488,6 +488,27 @@ class CLITests(unittest.TestCase):
         self.execute("restore", safe, "--session", session, "--allow-unmatched")
         self.assertEqual((self.root / "source.restored.txt").read_text(), f"{PHONE} <<PHONE_\n01>>")
         self.assert_no_session()
+
+    def test_layered_addresses_round_trip_without_matching_unanchored_numbers(self):
+        addresses = (
+            ("四川省成都市武侯区玉林街道玉林小区", "3栋2单元501室"),
+            ("广东省深圳市南山区科技园南区", "B座1204室"),
+            ("四川省成都市高新区天府大道北段", "18号附2号"),
+            ("四川省成都市高新区天府大道", "１８－２号"),
+            ("杭州市西湖区文三路", "259号"),
+            ("昌地火炬大厦", "2号楼601"),
+        )
+        safe_text = ("四川成都武侯区，《烟草专卖法》第38条第2款。"
+                     "共3栋建筑、每层501平方米。转账金额 1204 元。")
+        raw = "；".join(coarse + tail for coarse, tail in addresses) + "\r\n" + safe_text
+        expected = "；".join(f"{coarse}<<ADDR_{i:02d}>>" for i, (coarse, _) in enumerate(addresses, 1))
+        source = self.fixture("address.txt", raw)
+        report, _ = self.execute("redact", source, "--regex-only", "--case", "addresses")
+        self.assertIn("ADDR=6", report)
+        safe = self.root / "address.safe.txt"
+        self.assertEqual(safe.read_bytes(), (expected + "\r\n" + safe_text).encode())
+        self.execute("restore", safe, "--case", "addresses")
+        self.assertEqual((self.root / "address.restored.txt").read_bytes(), source.read_bytes())
 
     def test_parallel_model_requests_and_status_lock(self):
         first, second = self.fixture("first.txt", NAME), self.fixture("second.txt", OTHER)
@@ -538,7 +559,7 @@ class CLITests(unittest.TestCase):
         self.assertEqual(len({line.split()[1] for line in safe}), 6)
         self.assertEqual(audit_entries(self, self.vault), [
             {"channel": "cli", "action": "redact", "case": "regex", "format": ".txt",
-             "counts": {"NAME": 0, "ID": 0, "PHONE": 2}, "unmatched": 0, "status": "ok", "error_code": ""}
+             "counts": {"ADDR": 0, "NAME": 0, "ID": 0, "PHONE": 2}, "unmatched": 0, "status": "ok", "error_code": ""}
         ] * 6)
 
     def test_docx_markdown_template_fill_preserves_structure(self):

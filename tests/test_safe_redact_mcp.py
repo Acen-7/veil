@@ -12,6 +12,7 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+from xml.etree import ElementTree as ET
 from xml.sax.saxutils import escape
 import zipfile
 
@@ -250,11 +251,11 @@ class RedactionUpgradeTests(unittest.TestCase):
         alias = entries[0]["case"]
         self.assertRegex(alias, r"^case-[0-9a-f]{24}$")
         base = {"channel": "mcp", "case": alias, "format": ".docx", "unmatched": 0,
-                "counts": {"NAME": 3, "ID": 1, "PHONE": 1}, "status": "ok", "error_code": ""}
-        failure = {**base, "counts": {"NAME": 0, "ID": 0, "PHONE": 0}}
+                "counts": {"ADDR": 0, "NAME": 3, "ID": 1, "PHONE": 1}, "status": "ok", "error_code": ""}
+        failure = {**base, "counts": {"ADDR": 0, "NAME": 0, "ID": 0, "PHONE": 0}}
         self.assertEqual(entries, [
             {**base, "action": "inspect_table_redacted", "format": ".xlsx",
-             "counts": {"NAME": 3, "ID": 0, "PHONE": 1}},
+             "counts": {"ADDR": 0, "NAME": 3, "ID": 0, "PHONE": 1}},
             {**base, "action": "read_redacted"},
             {**base, "action": "write_restored"},
             {**failure, "action": "read_redacted", "status": "offline", "error_code": "OLLAMA_UNAVAILABLE"},
@@ -312,10 +313,10 @@ class RedactionUpgradeTests(unittest.TestCase):
                 result, = report["sheets"]
                 self.assertEqual(result["headers"], ["联系人", "备注", "身份证号"])
                 self.assertEqual(result["total_rows"], 2)
-                self.assertEqual(report["entity_counts"], {"NAME": 2, "PHONE": 1, "ID": 1})
+                self.assertEqual(report["entity_counts"], {"ADDR": 0, "NAME": 2, "PHONE": 1, "ID": 1})
                 self.assertRegex(result["sample_rows"][0][1], r"<<NAME_\d+>>,\r\n<<PHONE_01>>")
                 self.assertEqual(CLI.inspect_table(source, case, 0, regex_only=True)["entity_counts"],
-                                 {"NAME": 2, "PHONE": 0, "ID": 0})
+                                 {"ADDR": 0, "NAME": 2, "PHONE": 0, "ID": 0})
 
     def test_xlsx_sheet_relationships_and_values(self):
         source = self.root / "source.xlsx"
@@ -329,7 +330,7 @@ class RedactionUpgradeTests(unittest.TestCase):
         self.assertIn(f"交给{second['sheet']}，电话<<PHONE_01>>。", first["sample_rows"][0][2])
         self.assertEqual(second["total_rows"], 1)
         self.assertEqual(second["sample_rows"], [])
-        self.assertEqual(report["entity_counts"], {"NAME": 3, "PHONE": 1, "ID": 0})
+        self.assertEqual(report["entity_counts"], {"ADDR": 0, "NAME": 3, "PHONE": 1, "ID": 0})
         for secret in SECRETS:
             self.assertNotIn(secret, json.dumps(report, ensure_ascii=False))
 
@@ -356,7 +357,7 @@ class RedactionUpgradeTests(unittest.TestCase):
         self.assertRegex(first["sheet"], r"^<<NAME_\d+>>负责的登记表$")
         self.assertRegex(first["headers"][2], r"^<<NAME_\d+>>的交接记录$")
         self.assertRegex(first["sample_rows"][0][2], r"^由<<NAME_\d+>>到场签收，电话<<PHONE_01>>。$")
-        self.assertEqual(report["entity_counts"], {"NAME": 6, "PHONE": 1, "ID": 0})
+        self.assertEqual(report["entity_counts"], {"ADDR": 0, "NAME": 6, "PHONE": 1, "ID": 0})
 
     def test_mcp_table_ner_failure_returns_no_preview_or_mapping(self):
         source = self.root / "preview.xlsx"
@@ -404,7 +405,7 @@ class RedactionUpgradeTests(unittest.TestCase):
                              {"read_redacted", "inspect_table_redacted", "write_restored"})
             safe = client.call("read_redacted", path=str(docx), case="roundtrip")
             self.assertIn("<!-- T001.R02.C01 -->\n<<NAME_03>>", safe["content"])
-            self.assertEqual(safe["counts"], {"NAME": 3, "PHONE": 1, "ID": 1})
+            self.assertEqual(safe["counts"], {"ADDR": 0, "NAME": 3, "PHONE": 1, "ID": 1})
             table = client.call("inspect_table_redacted", path=str(xlsx), case="roundtrip", sample_rows=1)
             self.assertEqual(table["sheets"][0]["sample_rows"][0][0], "<<NAME_03>>")
             output = self.root / "restored.docx"
@@ -418,6 +419,20 @@ class RedactionUpgradeTests(unittest.TestCase):
             client.call("write_restored", output_path=str(invalid), template_path=str(docx), case="roundtrip",
                         content=safe["content"].replace("P0001", "P0099"), expect_error="ANCHOR_LAYOUT")
             self.assertFalse(invalid.exists())
+
+    def test_mcp_address_round_trip(self):
+        source = self.root / "address.txt"
+        source.write_text("四川省成都市武侯区玉林街道玉林小区3栋2单元501室", encoding="utf-8")
+        output = self.root / "restored.txt"
+        client = MCPProcess(self, self.env)
+        safe = client.call("read_redacted", path=str(source), case="addresses", regex_only=True)
+        self.assertEqual(safe["content"], "四川省成都市武侯区玉林街道玉林小区<<ADDR_01>>")
+        self.assertEqual(safe["counts"]["ADDR"], 1)
+        restored = client.call("write_restored", case="addresses", content=safe["content"], output_path=str(output))
+        self.assertEqual(restored["counts"]["ADDR"], 1)
+        self.assertTrue(restored["verified"])
+        self.assertEqual(restored["unmatched"], 0)
+        self.assertEqual(output.read_bytes(), source.read_bytes())
 
     def test_mcp_offline_and_write_guards(self):
         source = self.root / "input.txt"
@@ -506,7 +521,7 @@ class RedactionUpgradeTests(unittest.TestCase):
             sheet1_xml = package.read("xl/worksheets/sheet1.xml").decode("utf-8")
             self.assertIn("ZB-2026-001", sheet1_xml)
             self.assertIn(f"联系{NAME}，电话{PHONE}", sheet1_xml)
-            self.assertIn(f"'{OTHER}'!A2&amp;\"({ID18})\"", sheet1_xml)
+            self.assertEqual(ET.fromstring(sheet1_xml).findtext(f".//{{{X}}}f"), f"'{OTHER}'!A2&\"({ID18})\"")
             self.assertIn(f"{OTHER}({ID18})", sheet1_xml)
             self.assertIn(f"汇总：{NAME}", sheet1_xml)
             comment_xml = package.read("xl/comments1.xml").decode("utf-8")
@@ -544,7 +559,7 @@ class RedactionUpgradeTests(unittest.TestCase):
         csv_reply = client.call("write_restored", output_path=str(csv_out),
                                 content="编号,姓名,手机号\nZB-01,<<NAME_01>>,<<PHONE_01>>\n", case="xlsx-case")
         self.assertEqual(csv_reply, {"output_path": str(csv_out), "format": "csv",
-                                     "counts": {"ID": 0, "PHONE": 1, "NAME": 1}, "verified": True, "unmatched": 0})
+                                     "counts": {"ADDR": 0, "ID": 0, "PHONE": 1, "NAME": 1}, "verified": True, "unmatched": 0})
         self.assertEqual(csv_out.read_text(encoding="utf-8"), f"编号,姓名,手机号\nZB-01,{NAME},{PHONE}\n")
 
         xlsx_out = self.root / "final.xlsx"
