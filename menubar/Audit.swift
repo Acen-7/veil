@@ -634,6 +634,13 @@ actor AuditTailer {
     }
 }
 
+enum PasteMode: String, CaseIterable, Sendable {
+    case strict, analysis
+
+    var label: String { self == .strict ? "严格模式" : "分析模式" }
+    var arguments: [String] { ["--mode", rawValue] }
+}
+
 enum QuickActionSupport {
     static let supportedExtensions: Set<String> = ["md", "txt", "docx", "ofd", "xlsx", "csv"]
     static let restorableExtensions: Set<String> = ["md", "txt", "csv", "docx", "xlsx"]

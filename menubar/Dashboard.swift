@@ -16,46 +16,80 @@ struct Dashboard: View {
         let summary = model.snapshot[range]
         VStack(spacing: 9) {
             header
-            quickStrip
-            Picker("统计范围", selection: $range) {
-                ForEach(AuditRange.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            if quick.showingQuery {
+                PublicLookupForm { quick.showingQuery = false }
+            } else {
+                modeStrip
+                quickStrip
+                statistics(summary)
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            HStack(spacing: 5) {
-                metric("已替换实体", summary.counts.total.formatted())
-                metric("处理次数", summary.successful.formatted())
-                metric("平均耗时", summary.averageDuration.map { "\($0.formatted(.number.precision(.fractionLength(0...1)))) ms" } ?? "—")
-                metric("安全拦截", summary.blocked.formatted(), tint: summary.blocked > 0 ? .orange : .primary)
-            }
-            VStack(alignment: .leading, spacing: 8) {
-                composition(summary.counts)
-                Divider()
-                trend(model.snapshot.dailySeries)
-            }
-            .padding(10)
-            .background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 10))
-
-            Picker("详情", selection: $detail) {
-                ForEach(Detail.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            details(summary)
-                .frame(height: 175)
-            Divider()
-            HStack {
-                Text("零明文统计 · 已存 \(model.snapshot.dictionaries) 组本地词表")
-                    .monospacedDigit()
-                Spacer()
-                Button("退出") { NSApplication.shared.terminate(nil) }
-                    .buttonStyle(.plain)
-            }
-            .font(.caption)
-            .foregroundStyle(.secondary)
         }
         .padding(14)
         .frame(width: 360)
+    }
+
+    private var modeStrip: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 8) {
+                Picker("脱敏模式", selection: Binding(get: { quick.pasteMode }, set: quick.selectMode)) {
+                    ForEach(PasteMode.allCases, id: \.self) { mode in
+                        Text(mode.label).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                Button { quick.showingQuery = true } label: {
+                    Label("公开查询", systemImage: "magnifyingglass")
+                }
+                .help("仅生成查询词，不联网，不改变脱敏模式")
+            }
+            .disabled(quick.isBusy)
+            Text(quick.pasteMode == .strict
+                 ? "隐藏姓名，私人地址最多保留至区县"
+                 : "隐藏姓名，保留街道和小区，遮盖门牌房号")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder
+    private func statistics(_ summary: AuditSummary) -> some View {
+        Picker("统计范围", selection: $range) {
+            ForEach(AuditRange.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        HStack(spacing: 5) {
+            metric("已替换实体", summary.counts.total.formatted())
+            metric("处理次数", summary.successful.formatted())
+            metric("平均耗时", summary.averageDuration.map { "\($0.formatted(.number.precision(.fractionLength(0...1)))) ms" } ?? "—")
+            metric("安全拦截", summary.blocked.formatted(), tint: summary.blocked > 0 ? .orange : .primary)
+        }
+        VStack(alignment: .leading, spacing: 8) {
+            composition(summary.counts)
+            Divider()
+            trend(model.snapshot.dailySeries)
+        }
+        .padding(10)
+        .background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 10))
+
+        Picker("详情", selection: $detail) {
+            ForEach(Detail.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        details(summary)
+            .frame(height: 175)
+        Divider()
+        HStack {
+            Text("零明文统计 · 已存 \(model.snapshot.dictionaries) 组本地词表")
+                .monospacedDigit()
+            Spacer()
+            Button("退出") { NSApplication.shared.terminate(nil) }
+                .buttonStyle(.plain)
+        }
+        .font(.caption)
+        .foregroundStyle(.secondary)
     }
 
     private var header: some View {
@@ -333,5 +367,70 @@ struct Dashboard: View {
         }
         .monospacedDigit()
         .accessibilityElement(children: .combine)
+    }
+}
+
+private struct PublicLookupForm: View {
+    let close: () -> Void
+    @State private var input: [String: String] = [:]
+    @State private var preview = ""
+    @State private var notice = ""
+    @State private var generating = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Button(action: close) { Label("返回", systemImage: "chevron.left") }
+                    .buttonStyle(.borderless)
+                Spacer()
+                Text("公开查询").font(.headline)
+            }
+            Text("仅填写已确认公开的信息。查询词在本机生成，不联网，也不会改变 ⌥V 的脱敏模式。")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            ForEach(PublicLookup.fields, id: \.self) { field in
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(field).font(.caption)
+                    TextField("选填", text: Binding(
+                        get: { input[field, default: ""] },
+                        set: { input[field] = $0; preview = ""; notice = "" }
+                    ))
+                    .accessibilityLabel(field)
+                    .textFieldStyle(.roundedBorder)
+                    .disabled(generating)
+                }
+            }
+            Button(generating ? "正在生成…" : "生成查询词") {
+                generating = true
+                notice = ""
+                preview = ""
+                Task {
+                    defer { generating = false }
+                    do {
+                        preview = try await PublicLookup.generate(input)
+                    } catch {
+                        notice = "未生成查询词，请检查字段格式及公开范围。"
+                    }
+                }
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(generating || input.values.allSatisfy { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
+            Divider()
+            Text(preview.isEmpty ? "预览确认后可复制查询词" : preview)
+                .foregroundStyle(preview.isEmpty ? Color.secondary : Color.primary)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Button("复制查询词") {
+                    let board = NSPasteboard.general
+                    board.clearContents()
+                    notice = board.setString(preview, forType: .string) ? "已复制" : "复制失败"
+                }
+                .disabled(preview.isEmpty)
+                Text(notice).font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }

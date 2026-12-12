@@ -280,6 +280,17 @@ final class Veil: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+        // Accessory apps have no default Edit menu for the query fields.
+        let menu = NSMenu()
+        let edit = NSMenu(title: "编辑")
+        edit.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        edit.addItem(withTitle: "复制", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        edit.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        edit.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        let editItem = NSMenuItem()
+        menu.addItem(editItem)
+        editItem.submenu = edit
+        NSApp.mainMenu = menu
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         statusItem = item
         item.button?.target = self
@@ -303,6 +314,10 @@ final class Veil: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         model.onOllamaChange = { [weak self] state in self?.setIcon(state) }
         model.onBadgeChange = { [weak self] badge in self?.setBadge(badge) }
         quick.onVaultMutation = { [weak self] in self?.model.refresh() }
+        quick.onModeChange = { [weak self] in
+            guard let self else { return }
+            self.setIcon(self.currentOllamaState)
+        }
         setIcon(.checking)
         model.startMonitoring()
         model.setVisible(false)
@@ -359,7 +374,13 @@ final class Veil: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private func applyBaseSymbol(_ state: OllamaState, applyAlpha: Bool = true) {
         let appearance = ollamaAppearance(state)
         let image: NSImage?
-        if state == .sleeping {
+        if quick.pasteMode == .analysis {
+            let symbol = appearance.symbol == "exclamationmark.shield" ? "exclamationmark.magnifyingglass" : "magnifyingglass"
+            let magnifier = NSImage(systemSymbolName: symbol, accessibilityDescription: "分析模式")
+                ?? NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: "分析模式")
+            image = magnifier?.withSymbolConfiguration(menuBarSymbolConfig)
+            image?.isTemplate = true
+        } else if state == .sleeping {
             image = sleepingShieldImage
         } else if let symbol = appearance.symbol {
             let symbolImage = NSImage(systemSymbolName: symbol, accessibilityDescription: appearance.label)?
@@ -387,7 +408,7 @@ final class Veil: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     private func updateAccessibilityAndTooltip() {
-        let label = ollamaAppearance(currentOllamaState).label
+        let label = quick.pasteMode.label + " · " + ollamaAppearance(currentOllamaState).label
         let text: String
         if let badge = currentBadge {
             text = "Veil · \(label) · 实时\(badge.kind.verb) \(badge.targetCount) 个实体"
@@ -537,6 +558,7 @@ final class Veil: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     func popoverDidClose(_ notification: Notification) {
+        quick.showingQuery = false
         removeDismissMonitors()
         model.setVisible(false)
     }

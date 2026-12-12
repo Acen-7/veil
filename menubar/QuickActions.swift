@@ -288,6 +288,28 @@ enum VeilCLIRunner {
     }
 }
 
+enum PublicLookup {
+    static let fields = ["企业名称", "统一社会信用代码", "公开姓名", "公开地址"]
+
+    static func generate(_ input: [String: String]) async throws -> String {
+        let values = input.mapValues { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.value.isEmpty }
+        guard !values.isEmpty, values.allSatisfy({ fields.contains($0.key) && $0.value.count <= 100 }) else {
+            throw VeilCLIError.failed("请检查公开字段")
+        }
+        let json = try JSONEncoder().encode(values)
+        let (code, output, _) = try await VeilCLIRunner.runRaw(
+            arguments: ["query"], stdinText: String(decoding: json, as: UTF8.self),
+            vaultRoot: VaultReader.configuredRoot
+        )
+        let terms = String(decoding: output, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard code == 0, !terms.isEmpty, !terms.contains("\n") else {
+            throw VeilCLIError.failed("请检查公开字段")
+        }
+        return terms
+    }
+}
+
 enum HUDTone {
     case working
     case success
@@ -454,6 +476,18 @@ final class QuickActionController: ObservableObject {
     @Published private(set) var accessibilityTrusted = false
     @Published private(set) var isBusy = false
 
+    // Session-only. Never change the environment or the MCP default.
+    @Published private(set) var pasteMode: PasteMode = .strict
+    @Published var showingQuery = false
+    var onModeChange: (() -> Void)?
+    private var lastOutputMode: PasteMode?
+
+    func selectMode(_ mode: PasteMode) {
+        guard !isBusy, mode != pasteMode else { return }
+        pasteMode = mode
+        onModeChange?()
+    }
+
     var onVaultMutation: (() -> Void)?
 
     private let vaultRoot = VaultReader.configuredRoot
@@ -529,7 +563,7 @@ final class QuickActionController: ObservableObject {
             defer { self.isBusy = false }
             do {
                 cleanupStagedFiles(olderThan: Self.stagedRetentionSeconds)
-                let args = ["clip-redact", "--json", "--to-dir", stagedDirectory.path] + supported.map(\.path)
+                let args = ["clip-redact", "--json", "--to-dir", stagedDirectory.path] + pasteMode.arguments + supported.map(\.path)
                 let result = try await VeilCLIRunner.runJSON(arguments: args, vaultRoot: vaultRoot)
                 let outputURLs = (result.files ?? []).map { URL(fileURLWithPath: $0) }
                 guard !outputURLs.isEmpty else {
@@ -656,7 +690,7 @@ final class QuickActionController: ObservableObject {
     }
 
     private func performSmartPaste() {
-        guard !isBusy else { return }
+        guard !isBusy, !showingQuery else { return }
         let trusted = AccessibilityHelper.isTrusted(prompt: true)
         accessibilityTrusted = trusted
         guard trusted else {
@@ -672,6 +706,11 @@ final class QuickActionController: ObservableObject {
         // Double-tap / self-written guard: if the clipboard still holds Veil's own just-redacted
         // output from within the last 60s, re-paste it as redacted without ever restoring.
         if let lastRedacted = lastRedactedChangeCount, currentChangeCount == lastRedacted {
+            // Never re-paste a less restrictive result or auto-restore it after a switch.
+            guard lastOutputMode == pasteMode else {
+                hud.show("模式已切换，请重新复制原文或文件", tone: .warning, autoHideAfter: 2.5)
+                return
+            }
             isBusy = true
             Task {
                 defer { self.isBusy = false }
@@ -708,7 +747,7 @@ final class QuickActionController: ObservableObject {
                 defer { self.isBusy = false }
                 do {
                     cleanupStagedFiles(olderThan: Self.stagedRetentionSeconds)
-                    let args = ["clip-smart", "--json", "--to-dir", stagedDirectory.path] + supported.map(\.path)
+                    let args = ["clip-smart", "--json", "--to-dir", stagedDirectory.path] + pasteMode.arguments + supported.map(\.path)
                     let result = try await VeilCLIRunner.runJSON(arguments: args, vaultRoot: vaultRoot)
                     let outputURLs = (result.files ?? []).map { URL(fileURLWithPath: $0) }
 
@@ -817,7 +856,7 @@ final class QuickActionController: ObservableObject {
                 if targetIsFinder {
                     cleanupStagedFiles(olderThan: Self.stagedRetentionSeconds)
                     let result = try await VeilCLIRunner.runJSON(
-                        arguments: ["clip-redact", "--json", "--to-dir", stagedDirectory.path],
+                        arguments: ["clip-redact", "--json", "--to-dir", stagedDirectory.path] + pasteMode.arguments,
                         stdinText: text,
                         vaultRoot: vaultRoot
                     )
@@ -835,7 +874,7 @@ final class QuickActionController: ObservableObject {
                     hud.show(msg, tone: .success, autoHideAfter: 2.0)
                 } else {
                     let result = try await VeilCLIRunner.runJSON(
-                        arguments: ["clip-redact", "--json"],
+                        arguments: ["clip-redact", "--json"] + pasteMode.arguments,
                         stdinText: text,
                         vaultRoot: vaultRoot
                     )
@@ -905,6 +944,7 @@ final class QuickActionController: ObservableObject {
         let count = pasteboard.changeCount
         managedChangeCount = count
         lastRedactedChangeCount = count
+        lastOutputMode = pasteMode
         scheduleClipboardClear(expectedChangeCount: count, delay: Self.clipboardClearDelay)
     }
 
@@ -950,6 +990,7 @@ final class QuickActionController: ObservableObject {
         let count = pasteboard.changeCount
         managedChangeCount = count
         lastRedactedChangeCount = isRedactedOutput ? count : nil
+        lastOutputMode = isRedactedOutput ? pasteMode : nil
         if let delay {
             scheduleClipboardClear(expectedChangeCount: count, delay: delay)
         }

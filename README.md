@@ -98,6 +98,8 @@ open "$HOME/Applications/Veil.app"
 
 The shield shows local Ollama and model status, operation counts, and recent audit activity, with a live shield animation during background operations. Click outside the panel or press Esc to dismiss it.
 
+- **Paste policy**. Open Veil in the menu bar and choose Strict (shield) or Analysis (magnifier). The choice applies to the next `⌥V` or Finder redaction. Copy the original again after switching. Restarting Veil resets it to Strict. MCP and standalone CLI defaults are unchanged.
+- **Public lookup**. Enter verified public fields, generate terms locally, then review and explicitly copy them. This action does not read the clipboard, search online, or change the paste policy. Going back or closing the popover clears the form.
 - **Single smart shortcut (`⌥V` same-type auto redact / restore paste)**: Regular `⌘C` / `⌘V` stays untouched. Pressing **`⌥V`** inspects the clipboard automatically:
   - **Copied text**: Auto-redacts or auto-restores as text (wiping restored plaintext immediately after paste; packaging as `.md` or `.docx` when pasting into Finder).
   - **Copied files (`.docx`/`.xlsx`/`.csv`/`.md`/`.txt`/`.ofd`)**: Always pastes complete files in their original format across web chats, Mail/WeChat, and Finder (full in-place `.docx`/`.xlsx`/`.csv` redaction and restoration preserving styles, formulas, and encodings, with anonymized filenames).
