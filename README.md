@@ -9,6 +9,14 @@ Veil replaces supported personal information with reversible placeholders before
 - Scan recognized name columns across CSV and XLSX files. Return redacted headers and a configurable sample, defaulting to five rows.
 - Reuse placeholders within a case and monitor operations through a local audit log of counts and outcomes.
 
+## Standalone workflows
+
+- **Share a document** with the default `strict` policy. Detected private addresses retain at most the district or county. The CLI, MCP reads and quick paste default to this policy.
+- **Analyze local data** with `veil-redact table sample.csv --case demo --mode analysis`. This keeps neighborhood context and masks detected door or unit details. Names stay masked unless explicitly approved locally. Review combinations of fields before disclosure.
+- **Prepare a public lookup** with `printf '%s' '{"企业名称":"星河示例有限公司"}' | veil-redact query`. This offline command accepts only selected company names, business codes, explicitly public names or public addresses. Verify the source before copying the result.
+
+MCP reads accept an optional `mode`. Python callers can use `chosen_spans(text, names, allow, mode="analysis")` with supplied name candidates and the separate `public_query(fields)` function. The reversible `IDENT` category covers email, license plates, likely payment cards and labeled account, order, parcel and transaction identifiers. Unlabeled values, unusual formats and ambiguous addresses require manual review.
+
 ```mermaid
 flowchart LR
     A[Local document or table] --> B[Rules and local Ollama]

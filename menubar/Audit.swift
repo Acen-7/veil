@@ -2,7 +2,7 @@ import Darwin
 import Foundation
 
 enum Entity: String, CaseIterable, Sendable {
-    case name = "NAME", identity = "ID", phone = "PHONE"
+    case name = "NAME", identity = "ID", phone = "PHONE", address = "ADDR", identifier = "IDENT"
 }
 
 struct EntityCounts: Sendable {
@@ -637,7 +637,7 @@ actor AuditTailer {
 enum QuickActionSupport {
     static let supportedExtensions: Set<String> = ["md", "txt", "docx", "ofd", "xlsx", "csv"]
     static let restorableExtensions: Set<String> = ["md", "txt", "csv", "docx", "xlsx"]
-    private static let tokenPattern = try! NSRegularExpression(pattern: #"<<(?:NAME|ID|PHONE)_[0-9]{2,}>>"#)
+    private static let tokenPattern = try! NSRegularExpression(pattern: #"<<(?:NAME|ID|PHONE|ADDR|IDENT)_[0-9]{2,}>>"#)
 
     static func containsVeilToken(_ text: String) -> Bool {
         let range = NSRange(text.startIndex..<text.endIndex, in: text)

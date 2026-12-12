@@ -176,7 +176,7 @@ struct Dashboard: View {
     }
 
     private func composition(_ counts: EntityCounts) -> some View {
-        let keys: [(Entity, String, Color)] = [(.name, "姓名", .blue), (.identity, "身份证", .purple), (.phone, "手机号", .teal)]
+        let keys: [(Entity, String, Color)] = [(.name, "姓名", .blue), (.identity, "身份证", .purple), (.phone, "手机", .teal), (.address, "地址", .orange), (.identifier, "标识", .pink)]
         return VStack(alignment: .leading, spacing: 6) {
             Text("敏感类型构成").font(.caption.weight(.semibold))
             stackedBar(keys.map { ($0.2, counts.share(of: $0.0)) })

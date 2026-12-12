@@ -503,7 +503,7 @@ class CLITests(unittest.TestCase):
         raw = "；".join(coarse + tail for coarse, tail in addresses) + "\r\n" + safe_text
         expected = "；".join(f"{coarse}<<ADDR_{i:02d}>>" for i, (coarse, _) in enumerate(addresses, 1))
         source = self.fixture("address.txt", raw)
-        report, _ = self.execute("redact", source, "--regex-only", "--case", "addresses")
+        report, _ = self.execute("redact", source, "--regex-only", "--case", "addresses", "--mode", "analysis")
         self.assertIn("ADDR=6", report)
         safe = self.root / "address.safe.txt"
         self.assertEqual(safe.read_bytes(), (expected + "\r\n" + safe_text).encode())

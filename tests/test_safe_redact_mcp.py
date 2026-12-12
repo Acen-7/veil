@@ -425,8 +425,11 @@ class RedactionUpgradeTests(unittest.TestCase):
         source.write_text("四川省成都市武侯区玉林街道玉林小区3栋2单元501室", encoding="utf-8")
         output = self.root / "restored.txt"
         client = MCPProcess(self, self.env)
-        safe = client.call("read_redacted", path=str(source), case="addresses", regex_only=True)
+        safe = client.call("read_redacted", path=str(source), case="addresses", regex_only=True, mode="analysis")
         self.assertEqual(safe["content"], "四川省成都市武侯区玉林街道玉林小区<<ADDR_01>>")
+        strict = client.call("read_redacted", path=str(source), case="strict", regex_only=True)
+        self.assertEqual(strict["content"], "四川省成都市武侯区<<ADDR_01>>")
+        client.call("read_redacted", path=str(source), case="strict", mode="query", expect_error="MODE")
         self.assertEqual(safe["counts"]["ADDR"], 1)
         restored = client.call("write_restored", case="addresses", content=safe["content"], output_path=str(output))
         self.assertEqual(restored["counts"]["ADDR"], 1)

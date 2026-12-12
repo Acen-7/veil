@@ -216,6 +216,8 @@ struct SelfTest {
         precondition(quickSnap.all.recent.first?.action == "快捷还原" && quickSnap.all.recent.first?.kind == .restore)
         precondition(quickSnap.all.recent.last?.action == "快捷脱敏" && quickSnap.all.recent.last?.kind == .redact)
 
+        precondition(QuickActionSupport.containsVeilToken("<<ADDR_01>>"))
+        precondition(QuickActionSupport.containsVeilToken("<<IDENT_02>>"))
         precondition(QuickActionSupport.containsVeilToken("联系 <<NAME_01>> 和 <<PHONE_02>>"))
         precondition(!QuickActionSupport.containsVeilToken("普通正文，没有占位符"))
         precondition(QuickActionSupport.isSupportedFile(URL(fileURLWithPath: "/tmp/a.docx")))

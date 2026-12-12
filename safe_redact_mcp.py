@@ -23,11 +23,11 @@ PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 TOOL_SPECS = {
     "read_redacted": (
         "Read a local Markdown, text, Word or OFD file as redacted text. Word includes paragraph anchors.",
-        {"path": "string", "case": "string"}, {"regex_only": "boolean"},
+        {"path": "string", "case": "string"}, {"regex_only": "boolean", "mode": "string"},
     ),
     "inspect_table_redacted": (
         "Register name columns from a local XLSX or CSV and redact the sample with local NER.",
-        {"path": "string", "case": "string"}, {"sample_rows": "integer", "regex_only": "boolean"},
+        {"path": "string", "case": "string"}, {"sample_rows": "integer", "regex_only": "boolean", "mode": "string"},
     ),
     "write_restored": (
         "Restore placeholders into a new local file (.md/.txt/.csv from content; .docx from anchored content + template_path; .xlsx from template_path).",
@@ -42,6 +42,8 @@ def tool_list():
     tools = []
     for name, (description, required, optional) in TOOL_SPECS.items():
         properties = {key: {"type": value} for key, value in {**required, **optional}.items()}
+        if "mode" in properties:
+            properties["mode"].update(enum=list(redact.MODES), default="strict")
         if "sample_rows" in properties:
             properties["sample_rows"].update(minimum=0, default=5)
         tools.append({"name": name, "description": description,
@@ -235,7 +237,9 @@ def call_tool(params):
             raise redact.RedactError("ARGUMENT 工具参数无效。")
         if not case.strip():
             raise redact.RedactError("CASE_ID 案件代号不能为空。")
-        result = HANDLERS[name](**arguments)
+        kwargs = dict(arguments)
+        with redact.privacy_mode(kwargs.pop("mode", "strict")):
+            result = HANDLERS[name](**kwargs)
         return tool_result(result)
     except redact.RedactError as exc:
         error = exc

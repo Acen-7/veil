@@ -5,6 +5,7 @@ import argparse
 from bisect import bisect_right
 from collections import Counter, deque
 from contextlib import contextmanager
+from contextvars import ContextVar
 import csv
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -157,6 +158,7 @@ ENTITY_RULES = (
     EntityRule("PHONE", re.compile(r"(?<!\d)[1１][3-9３-９][0-9０-９][ \u00a0\u3000\-‑–]?[0-9０-９]{4}[ \u00a0\u3000\-‑–]?[0-9０-９]{4}(?!\d)")),
     EntityRule("NAME"),
     EntityRule("ADDR", ADDRESS_DETAIL, group=1),
+    EntityRule("IDENT"),
 )
 ENTITY_KEYS = tuple(rule.key for rule in ENTITY_RULES)
 TOKEN = re.compile(r"<<(" + "|".join(ENTITY_KEYS) + r")_([0-9]{2,})>>")
@@ -166,6 +168,123 @@ BROKEN_TOKEN = re.compile(
     r"<+[ \t]*(?:" + "|".join(ENTITY_KEYS) + r")[ \t_-]*>+",
     re.IGNORECASE,
 )
+
+
+# Public API: explicit mode for library callers, request-local defaults for nested
+# document processors. Public queries never run through a passthrough text mode.
+MODES = ("strict", "analysis")
+_mode = ContextVar("veil_mode", default="strict")
+
+
+@contextmanager
+def privacy_mode(mode):
+    if mode not in MODES:
+        raise RedactError("MODE 无效的脱敏模式。")
+    token = _mode.set(mode)
+    try:
+        yield
+    finally:
+        _mode.reset(token)
+
+
+PRIVATE_FIELDS = frozenset("""
+银行卡号 银行卡 银行账号 个人账号 银行账户 账号 账户 卡号 微信 微信号 微信账号 QQ QQ号 支付宝 支付宝账号
+邮箱 电子邮箱 快递单号 物流单号 运单号 订单号 交易单号 交易流水号 流水号 车牌 车牌号
+""".split())
+PUBLIC_FIELDS = frozenset(("公司名称", "企业名称", "统一社会信用代码", "公开姓名", "公开地址"))
+_PRIVATE_LABEL = re.compile(
+    r"(?:" + "|".join(sorted(PRIVATE_FIELDS, key=len, reverse=True)) +
+    r")[ \t]*(?:[:：=][ \t]*)?([a-z0-9_.@+%-]{3,})", re.I)
+_EMAIL = re.compile(r"[a-z0-9_.%+-]+@[a-z0-9.-]+\.[a-z]{2,}", re.I)
+_PLATE = re.compile(r"[京津沪渝冀豫云辽黑湘皖鲁新苏浙赣鄂桂甘晋蒙陕吉闽贵粤青藏川宁琼][A-HJ-NP-Z][A-HJ-NP-Z0-9]{4,5}[A-HJ-NP-Z0-9挂学警港澳](?![a-z0-9])", re.I)
+_CARD = re.compile(r"(?<![a-z0-9])(?:[3456][0-9]{12,18}|[3456][0-9]{3}(?:[ -][0-9]{4}){3}(?:[ -][0-9]{3})?)(?![a-z0-9])", re.I)
+_FINANCIAL = re.compile(r"(?:银行卡号?|银行账号|银行账户|卡号)[ \t]*[:：=]?[ \t]*([0-9]{4}(?:[ -][0-9]{4}){3}(?:[ -][0-9]{3})?)")
+_PUBLIC_LABEL = re.compile(r"(公司名称|企业名称|统一社会信用代码|公开姓名|公开地址)[ \t]*[:：][ \t]*([^，,；;。\n\r\t|]+)")
+_DISTRICT = re.compile(r"(?:自治县|旗|县|(?<![小园社])区)")
+_STREET = re.compile(r"街道|小区|社区|大道|路|巷|胡同|花园|公寓|大厦|弄|乡|镇|村")
+_ADDRESS_FIELD = re.compile(r"(?:地址|住址|住所)[ \t]*[:：][ \t]*([^，,；;。\n\r\t|]+)")
+_REGION_TEXT = re.compile(r"[\u3400-\u9fff]{2,40}(?:街道|小区|社区|大道|路|巷|花园|公寓|大厦|村|乡|镇|胡同|弄)[\u3400-\u9fff0-9０-９A-Za-z\-]{0,48}")
+
+
+def public_field(field, text):
+    if field not in PUBLIC_FIELDS:
+        return False
+    if field == "统一社会信用代码":
+        alphabet = "0123456789ABCDEFGHJKLMNPQRTUWXY"
+        if len(text) != 18 or any(char not in alphabet for char in text) or (text[:17].isdigit() and valid_id(text)):
+            return False
+        check = sum(alphabet.index(char) * pow(3, i, 31) for i, char in enumerate(text[:-1]))
+        return alphabet[-check % 31] == text[-1]
+    if _PRIVATE_LABEL.search(text) or _PLATE.search(text) or re.search(r"案情|嫌疑|涉案|转账|收款|电话|身份证|备注", text):
+        return False
+    if field in ("企业名称", "公司名称"):
+        return bool(re.fullmatch(r"[\u3400-\u9fffA-Za-z（）()·]{2,60}(?:公司|集团|企业|厂|商行|合作社)", text))
+    if field == "公开姓名":
+        return bool(NAME_FORM.fullmatch(text))
+    return field == "公开地址" and bool(re.fullmatch(r"[\u3400-\u9fffA-Za-z0-9\-]{4,80}", text)
+                                      and _ADDRESS_CONTEXT.search(text) and not re.search(r"\d{8}", text.replace("-", "")))
+
+
+def public_query(fields):
+    """Generate local search terms only from explicitly selected public fields."""
+    if not isinstance(fields, dict) or not fields or any(
+        not isinstance(v, str) or not public_field(k, v)
+        for k, v in fields.items()
+    ):
+        raise RedactError("QUERY_FIELDS 仅接受格式有效的公开查询字段。")
+    return " ".join(dict.fromkeys(fields.values()))
+
+
+def query_command(args, vault):
+    try:
+        fields = json.load(sys.stdin)
+    except ValueError:
+        raise RedactError("QUERY_FIELDS 请提供 JSON 对象。") from None
+    print(public_query(fields))
+
+
+def strict_offset(text):
+    district = _DISTRICT.search(text)
+    street = _STREET.search(text)
+    if district and (not street or street.start() > district.start()):
+        return district.end()
+    return 0
+
+
+def policy_spans(value, mode):
+    # Preserve offsets when folding full-width ASCII.
+    folded = value.translate(_ASCII_WIDTH)
+    for match in _FINANCIAL.finditer(folded):
+        yield (*match.span(1), "IDENT")
+    for match in _PRIVATE_LABEL.finditer(folded):
+        yield (*match.span(1), "IDENT")
+    for pattern in (_EMAIL, _PLATE, _CARD):
+        for match in pattern.finditer(folded):
+            if pattern is _CARD and len(match[0]) in (15, 18) and match[0].isdigit() and valid_id(match[0]):
+                continue
+            yield (*match.span(), "IDENT")
+    if mode == "strict":
+        for match in ADDRESS_DETAIL.finditer(value):
+            start = match.start()
+            while start and re.fullmatch(r"[\u3400-\u9fff]", value[start-1]):
+                start -= 1
+            yield start + strict_offset(value[start:match.end()]), match.end(), "ADDR"
+    for match in _ADDRESS_FIELD.finditer(value):
+        raw = match[1]
+        offset = strict_offset(raw) if mode == "strict" else address_detail_offset(raw, raw)
+        if offset < len(raw):
+            yield match.start(1) + offset, match.end(1), "ADDR"
+    if mode == "strict":
+        for match in _REGION_TEXT.finditer(value):
+            raw = match[0]
+            if not (_DISTRICT.search(raw) or ADDRESS_DETAIL.search(raw) or raw.endswith(("街道", "小区", "社区"))):
+                continue
+            offset = strict_offset(raw)
+            if offset < len(raw):
+                yield match.start() + offset, match.end(), "ADDR"
+
+
+_ASCII_WIDTH = str.maketrans({i: i - 0xFEE0 for i in range(0xFF01, 0xFF5F)})
 
 
 def literal_spans(value, terms):
@@ -178,13 +297,20 @@ def literal_spans(value, terms):
             stop = start + 1
 
 
-def entity_spans(value, names, allow):
-    for start, end in literal_spans(value, allow):
-        yield start, end, None
+def entity_spans(value, names, allow, *, mode=None):
+    mode = _mode.get() if mode is None else mode
+    if mode not in MODES:
+        raise RedactError("MODE 无效的脱敏模式。")
+    yield from policy_spans(value, mode)
+    for match in _PUBLIC_LABEL.finditer(value):
+        if public_field(match[1], match[2]):
+            yield (*match.span(2), None)
     for rule in ENTITY_RULES:
+        if rule.key == "IDENT":
+            continue
         if rule.pattern is None:
             # Scan each literal independently of shorter prefixes at the same position.
-            for start, end in literal_spans(value, names):
+            for start, end in literal_spans(value, set(names).difference(allow)):
                 yield start, end, rule.key
         else:
             for match in rule.pattern.finditer(value):
@@ -193,9 +319,9 @@ def entity_spans(value, names, allow):
                     yield start, end, rule.key
 
 
-def chosen_spans(value, names, allow):
+def chosen_spans(value, names, allow, *, mode=None):
     occupied = bytearray(len(value))
-    candidates = sorted(entity_spans(value, names, allow),
+    candidates = sorted(entity_spans(value, names, allow, mode=mode),
                         key=lambda span: (span[2] is not None, span[0] - span[1], span[0]))
     chosen = []
     for start, end, key in candidates:
@@ -491,7 +617,7 @@ def audit_log(channel, action, case, path, started, result=None, error=None, vau
     entry = {
         "ts": datetime.now().astimezone().isoformat(timespec="seconds"),
         "channel": channel, "action": action, "case": identifier, "format": suffix,
-        "counts": {key: counts.get(key, 0) for key in ENTITY_KEYS},
+        "counts": {key: counts.get(key, 0) for key in ENTITY_KEYS if key != "IDENT" or counts.get(key)},
         "unmatched": error.count if isinstance(error, UnmatchedError) else result.get("unmatched", 0),
         "duration_ms": (monotonic_ns() - started) // 1_000_000,
         "status": status, "error_code": code,
@@ -624,12 +750,17 @@ def new_usage():
 
 
 def usage_counts(usage):
-    return {key: sum(counts.values()) for key, counts in usage.items()}
+    return {key: sum(counts.values()) for key, counts in usage.items() if key != "IDENT" or counts}
 
 
 def redact_edits(fragment, mapping, names, allow, usage):
     edits = []
-    for start, end, key in chosen_spans(fragment, names, allow):
+    private = getattr(mapping, "private_cells", ())
+    if fragment.strip() in private:
+        spans = [(0, len(fragment), "IDENT")]
+    else:
+        spans = chosen_spans(fragment, names, allow)
+    for start, end, key in spans:
         token = mapping.token(key, fragment[start:end])
         usage[key][token] += 1
         edits.append((start, end, token))
@@ -1455,21 +1586,24 @@ class XlsxDocument:
                                            parser=ElementTree.XMLParser(target=SafeTreeBuilder("XLSX_XML", "XLSX")))
 
 
-def scan_sheet(name, rows, sample_rows, names):
+def scan_sheet(name, rows, sample_rows, names, private=None):
     rows = (row for row in rows if any(row))
     headers = next(rows, [])
     columns = name_columns(headers)
+    sensitive = [i for i, label in enumerate(headers) if label.strip().upper() in PRIVATE_FIELDS]
     samples = []
     total = 0
     for row in rows:
         total += 1
         names.update(row_names(row, columns))
+        if private is not None:
+            private.update(row[i].strip() for i in sensitive if i < len(row) and row[i].strip())
         if len(samples) < sample_rows:
             samples.append(row)
     return {"sheet": name, "headers": headers, "total_rows": total, "sample_rows": samples}
 
 
-def scan_table(path, sample_rows):
+def scan_table(path, sample_rows, private=None):
     names = set()
     if path.suffix.lower() == ".csv":
         try:
@@ -1477,7 +1611,7 @@ def scan_table(path, sample_rows):
                 try:
                     with path.open(encoding=encoding, newline="") as stream:
                         names.clear()
-                        sheet = scan_sheet("CSV", csv.reader(stream, strict=True), sample_rows, names)
+                        sheet = scan_sheet("CSV", csv.reader(stream, strict=True), sample_rows, names, private)
                     return [sheet], names
                 except UnicodeDecodeError:
                     if encoding == "gb18030":
@@ -1488,7 +1622,7 @@ def scan_table(path, sample_rows):
         sheets = []
         try:
             for name, rows in xlsx_sheets(path):
-                sheet = scan_sheet(name, rows, sample_rows, names)
+                sheet = scan_sheet(name, rows, sample_rows, names, private)
                 sheets.append(sheet)
                 sample_rows -= len(sheet["sample_rows"])
         except (zipfile.BadZipFile, ElementTree.ParseError, KeyError, ValueError, IndexError):
@@ -1529,18 +1663,28 @@ def inspect_table(path, case, sample_rows=5, vault=None, *, regex_only=False, ol
     with vault.lock():
         mapping = vault.load(map_file, required=False) or Mapping()
         for name in sorted(column_names):
-            if not any(term in name for term in allow):
+            if name not in allow:
                 usage["NAME"][mapping.token("NAME", name)] = 0
         names = (deny | mapping_names(mapping)) - allow
         lengths = {len(name) for name in names}
+        headers = {id(row): sheet["headers"] for sheet in sheets for row in sheet["sample_rows"]}
         for container, key in table_fragments(sheets):
             value = container[key]
+            columns = headers.get(id(container), ())
+            field = columns[key].strip() if columns and key < len(columns) else ""
+            if public_field(field, value):
+                continue
+            if field.upper() in PRIVATE_FIELDS and value.strip():
+                token = mapping.token("IDENT", value)
+                usage["IDENT"][token] += 1
+                container[key] = token
+                continue
             # Find mapped names without scanning the entire case dictionary for every cell.
             matches = {value[start:start + size] for size in lengths for start in range(len(value) - size + 1)
                        if value[start:start + size] in names}
             container[key] = apply_spans(value, redact_edits(value, mapping, matches, allow, usage))
         vault.save(map_file, mapping)
-    return {"sheets": sheets, "entity_counts": {key: len(counts) for key, counts in usage.items()}}
+    return {"sheets": sheets, "entity_counts": {key: len(counts) for key, counts in usage.items() if key != "IDENT" or counts}}
 
 
 def table(args, vault):
@@ -2259,7 +2403,8 @@ def redact_xlsx_to_dir(source, output_dir, args, vault, case):
     all_texts = list(package.iter_texts())
     if any(TOKEN.search(text) for text in all_texts):
         raise RedactError("INPUT_TOKEN 原文已含有效形式的占位符。")
-    _, column_names = scan_table(source, 0)
+    private = set()
+    _, column_names = scan_table(source, 0, private)
     text_args = SimpleNamespace(case=case, allow=None, deny=None, regex_only=args.regex_only,
                                 model=args.model, ollama_url=args.ollama_url)
     kind, _, map_file = vault.config(text_args)
@@ -2276,6 +2421,7 @@ def redact_xlsx_to_dir(source, output_dir, args, vault, case):
         names.update(mapping_names(mapping))
         names.difference_update(allow)
         lengths = {len(name) for name in names}
+        mapping.private_cells = private
         package.redact(mapping, names, lengths, allow, usage)
         dest = output_dir / _staged_clip_name("veil-safe", ".xlsx")
         try:
@@ -2288,6 +2434,42 @@ def redact_xlsx_to_dir(source, output_dir, args, vault, case):
             dest.unlink(missing_ok=True)
             raise
     return dest, usage_counts(usage)
+
+
+def redact_csv_fields(raw, mapping, names, lengths, allow, usage):
+    # Keep original quoting, delimiters and line endings for reversible edits.
+    pattern = re.compile(r'("(?:[^"]|"")*"|[^",\r\n]*)(,|\r\n|\n|\r|$)')
+    pos = column = 0
+    headers = []
+    first = True
+    result = []
+    while pos < len(raw):
+        match = pattern.match(raw, pos)
+        if not match or match.end() == pos:
+            raise RedactError("CSV_INVALID 表格结构无效。")
+        pos = match.end()
+        raw_cell, sep = match.groups()
+        quoted = raw_cell.startswith('"')
+        cell = raw_cell[1:-1] if quoted else raw_cell
+        field = headers[column] if not first and column < len(headers) else ""
+        if first:
+            headers.append(cell.strip())
+        if field.upper() in PRIVATE_FIELDS and cell.strip():
+            token = mapping.token("IDENT", cell)
+            usage["IDENT"][token] += 1
+            cell = token
+        elif not public_field(field, cell):
+            edits = redact_edits(cell, mapping, matching_names(cell, names, lengths), allow, usage)
+            cell = apply_spans(cell, edits)
+        result.extend((f'"{cell}"' if quoted else cell, sep))
+        column += 1
+        if sep != ",":
+            if first and not any(headers):
+                headers.clear()
+            else:
+                first = False
+            column = 0
+    return "".join(result)
 
 
 def redact_csv_to_dir(source, output_dir, args, vault, case):
@@ -2315,11 +2497,7 @@ def redact_csv_to_dir(source, output_dir, args, vault, case):
         names.update(mapping_names(mapping))
         names.difference_update(allow)
         lengths = {len(name) for name in names}
-        redacted_lines = [
-            apply_spans(line, redact_edits(line, mapping, matching_names(line, names, lengths), allow, usage))
-            for line in raw.splitlines(keepends=True)
-        ]
-        redacted = "".join(redacted_lines)
+        redacted = redact_csv_fields(raw, mapping, names, lengths, allow, usage)
         dest = output_dir / _staged_clip_name("veil-safe", ".csv")
         try:
             with staged_file(output_dir) as temporary:
@@ -2740,6 +2918,9 @@ def parser():
             scope.add_argument("--expired-clip", action="store_true")
             sub.add_argument("--ttl-hours", type=float, default=DEFAULT_CLIP_TTL_HOURS)
         sub.set_defaults(handler=handler)
+    for command in (redact_cli, table_cli, clip_smart_cli, clip_redact_cli):
+        command.add_argument("--mode", choices=MODES, default="strict", help="strict 严格，analysis 分析")
+    commands.add_parser("query", help="从标准输入 JSON 生成公开查询词，不联网").set_defaults(handler=query_command)
     return cli
 
 
@@ -2749,7 +2930,8 @@ def main(argv=None):
     try:
         args = parser().parse_args(argv)
         vault = Vault()
-        result = args.handler(args, vault)
+        with privacy_mode(getattr(args, "mode", "strict")):
+            result = args.handler(args, vault)
         return 0
     except RedactError as exc:
         error = exc
