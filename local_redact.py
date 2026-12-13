@@ -767,6 +767,35 @@ def redact_edits(fragment, mapping, names, allow, usage):
     return edits
 
 
+def _cached_redact_edits(fragment, mapping, names, lengths, allow, usage, cache, *, use_names=True):
+    if cache is None:
+        matched = matching_names(fragment, names, lengths) if use_names else ()
+        return redact_edits(fragment, mapping, matched, allow, usage)
+    cache_key = (use_names, fragment)
+    cached = cache.get(cache_key)
+    if cached is not None:
+        edits, hits = cached
+        for entity_key, token in hits:
+            usage[entity_key][token] += 1
+        return edits
+    matched = matching_names(fragment, names, lengths) if use_names else ()
+    private = getattr(mapping, "private_cells", ())
+    if fragment.strip() in private:
+        spans = [(0, len(fragment), "IDENT")]
+    else:
+        spans = chosen_spans(fragment, matched, allow)
+    edits = []
+    hits = []
+    for start, end, key in spans:
+        token = mapping.token(key, fragment[start:end])
+        usage[key][token] += 1
+        edits.append((start, end, token))
+        hits.append((key, token))
+    edits_tuple = tuple(edits)
+    cache[cache_key] = (edits_tuple, tuple(hits))
+    return edits_tuple
+
+
 def restore_text(value, mapping, usage, encode=False):
     return apply_spans(value, restore_edits(value, mapping, usage, encode))
 
@@ -1199,7 +1228,7 @@ def matching_names(value, names, lengths):
             if value[start:start + size] in names}
 
 
-def redact_dom_nodes(nodes, mapping, names, lengths, allow, usage, *, preserve_space=True):
+def redact_dom_nodes(nodes, mapping, names, lengths, allow, usage, *, preserve_space=True, cache=None):
     pieces = []
     offset = 0
     for node in nodes:
@@ -1210,8 +1239,7 @@ def redact_dom_nodes(nodes, mapping, names, lengths, allow, usage, *, preserve_s
     if not pieces:
         return False
     full_text = "".join(value for _, _, _, value in pieces)
-    matches = matching_names(full_text, names, lengths)
-    edits = redact_edits(full_text, mapping, matches, allow, usage)
+    edits = _cached_redact_edits(full_text, mapping, names, lengths, allow, usage, cache, use_names=True)
     if not edits:
         return False
     ends = [end for _, end, _, _ in pieces]
@@ -1231,10 +1259,9 @@ def redact_dom_nodes(nodes, mapping, names, lengths, allow, usage, *, preserve_s
     return True
 
 
-def redact_dom_element(node, mapping, names, lengths, allow, usage, *, preserve_space=False):
+def redact_dom_element(node, mapping, names, lengths, allow, usage, *, preserve_space=False, cache=None):
     original = dom_text_value(node)
-    matches = matching_names(original, names, lengths)
-    edits = redact_edits(original, mapping, matches, allow, usage)
+    edits = _cached_redact_edits(original, mapping, names, lengths, allow, usage, cache, use_names=True)
     if not edits:
         return False
     set_dom_text(node, apply_spans(original, edits), preserve_space=preserve_space)
@@ -1396,12 +1423,15 @@ class XlsxDocument:
                     yield dom_text_value(node)
 
     def redact(self, mapping, names, lengths, allow, usage):
+        # Operation-scoped dictionary cache deduplicates repeated cell/string scans
+        # while preserving exact usage counts and never persisting across modes/calls.
+        cell_cache = {}
         workbook, wb_changed = self.parts["xl/workbook.xml"]
         sheet_names = []
         sheet_name_changed = False
         for sheet in xlsx_dom_elements(workbook, "sheet"):
             name = sheet.getAttribute("name")
-            edits = redact_edits(name, mapping, matching_names(name, names, lengths), allow, usage)
+            edits = _cached_redact_edits(name, mapping, names, lengths, allow, usage, cell_cache, use_names=True)
             if edits:
                 redacted = apply_spans(name, edits)
                 if not redacted.strip() or len(redacted) > 31 or XLSX_SHEET_INVALID.search(redacted):
@@ -1414,14 +1444,14 @@ class XlsxDocument:
         if sheet_name_changed and len(sheet_names) != len(set(sheet_names)):
             raise RedactError("XLSX_SHEET_NAME 工作表名称脱敏后重复。")
         for defined in xlsx_dom_elements(workbook, "definedName"):
-            changed = redact_dom_element(defined, mapping, names, lengths, allow, usage)
+            changed = redact_dom_element(defined, mapping, names, lengths, allow, usage, cache=cell_cache)
             wb_changed = wb_changed or changed
         self.parts["xl/workbook.xml"][1] = wb_changed
 
         if self.shared_member is not None:
             shared_xml, shared_changed = self.parts[self.shared_member]
             for item in xlsx_dom_elements(shared_xml, "si"):
-                changed = redact_dom_nodes(xlsx_rich_text_nodes(item), mapping, names, lengths, allow, usage)
+                changed = redact_dom_nodes(xlsx_rich_text_nodes(item), mapping, names, lengths, allow, usage, cache=cell_cache)
                 shared_changed = shared_changed or changed
             self.parts[self.shared_member][1] = shared_changed
 
@@ -1433,21 +1463,21 @@ class XlsxDocument:
                 if kind == "inlineStr":
                     inline_node = next(xlsx_dom_children(cell, "is"), None)
                     if inline_node is not None:
-                        changed = redact_dom_nodes(xlsx_rich_text_nodes(inline_node), mapping, names, lengths, allow, usage)
+                        changed = redact_dom_nodes(xlsx_rich_text_nodes(inline_node), mapping, names, lengths, allow, usage, cache=cell_cache)
                         sheet_changed = sheet_changed or changed
                 if formula is not None:
-                    changed = redact_dom_element(formula, mapping, names, lengths, allow, usage)
+                    changed = redact_dom_element(formula, mapping, names, lengths, allow, usage, cache=cell_cache)
                     sheet_changed = sheet_changed or changed
                 if kind == "str":
                     value_node = next(xlsx_dom_children(cell, "v"), None)
                     if value_node is not None:
-                        changed = redact_dom_element(value_node, mapping, names, lengths, allow, usage)
+                        changed = redact_dom_element(value_node, mapping, names, lengths, allow, usage, cache=cell_cache)
                         sheet_changed = sheet_changed or changed
                 elif kind in ("", "n") and formula is None:
                     value_node = next(xlsx_dom_children(cell, "v"), None)
                     if value_node is not None:
                         original = dom_text_value(value_node).strip()
-                        edits = redact_edits(original, mapping, (), allow, usage)
+                        edits = _cached_redact_edits(original, mapping, (), (), allow, usage, cell_cache, use_names=False)
                         if edits:
                             redacted = apply_spans(original, edits)
                             prefix = f"{cell.prefix}:" if cell.prefix else ""
@@ -1462,7 +1492,7 @@ class XlsxDocument:
             for header_footer in xlsx_dom_elements(sheet_xml, "headerFooter"):
                 for child in xlsx_dom_children(header_footer):
                     if child.localName in XLSX_HEADER_FOOTER_TAGS:
-                        changed = redact_dom_element(child, mapping, names, lengths, allow, usage)
+                        changed = redact_dom_element(child, mapping, names, lengths, allow, usage, cache=cell_cache)
                         sheet_changed = sheet_changed or changed
             self.parts[member][1] = sheet_changed
 
@@ -1471,7 +1501,7 @@ class XlsxDocument:
             for comment in xlsx_dom_elements(comment_xml, "comment"):
                 text_node = next(xlsx_dom_children(comment, "text"), None)
                 if text_node is not None:
-                    changed = redact_dom_nodes(xlsx_rich_text_nodes(text_node), mapping, names, lengths, allow, usage)
+                    changed = redact_dom_nodes(xlsx_rich_text_nodes(text_node), mapping, names, lengths, allow, usage, cache=cell_cache)
                     comment_changed = comment_changed or changed
             self.parts[member][1] = comment_changed
 
@@ -1479,7 +1509,7 @@ class XlsxDocument:
             threaded_xml, threaded_changed = self.parts[member]
             for node in threaded_xml.getElementsByTagName("*"):
                 if node.localName == "text":
-                    changed = redact_dom_element(node, mapping, names, lengths, allow, usage)
+                    changed = redact_dom_element(node, mapping, names, lengths, allow, usage, cache=cell_cache)
                     threaded_changed = threaded_changed or changed
             self.parts[member][1] = threaded_changed
 
@@ -2438,11 +2468,15 @@ def redact_xlsx_to_dir(source, output_dir, args, vault, case):
 
 def redact_csv_fields(raw, mapping, names, lengths, allow, usage):
     # Keep original quoting, delimiters and line endings for reversible edits.
+    # Column-context dictionary cache deduplicates repeated (field, cell) scans
+    # while preserving bit-for-bit identical output, mappings, and usage counts.
     pattern = re.compile(r'("(?:[^"]|"")*"|[^",\r\n]*)(,|\r\n|\n|\r|$)')
     pos = column = 0
     headers = []
     first = True
     result = []
+    cell_cache = {}
+    edit_cache = {}
     while pos < len(raw):
         match = pattern.match(raw, pos)
         if not match or match.end() == pos:
@@ -2454,13 +2488,26 @@ def redact_csv_fields(raw, mapping, names, lengths, allow, usage):
         field = headers[column] if not first and column < len(headers) else ""
         if first:
             headers.append(cell.strip())
-        if field.upper() in PRIVATE_FIELDS and cell.strip():
+        cache_key = (field, cell)
+        cached = cell_cache.get(cache_key)
+        if cached is not None:
+            redacted_cell, hits = cached
+            for entity_key, token in hits:
+                usage[entity_key][token] += 1
+            cell = redacted_cell
+        elif field.upper() in PRIVATE_FIELDS and cell.strip():
             token = mapping.token("IDENT", cell)
             usage["IDENT"][token] += 1
+            cell_cache[cache_key] = (token, (("IDENT", token),))
             cell = token
         elif not public_field(field, cell):
-            edits = redact_edits(cell, mapping, matching_names(cell, names, lengths), allow, usage)
-            cell = apply_spans(cell, edits)
+            edits = _cached_redact_edits(cell, mapping, names, lengths, allow, usage, edit_cache, use_names=True)
+            redacted_cell = apply_spans(cell, edits) if edits else cell
+            hits = edit_cache[(True, cell)][1]
+            cell_cache[cache_key] = (redacted_cell, hits)
+            cell = redacted_cell
+        else:
+            cell_cache[cache_key] = (cell, ())
         result.extend((f'"{cell}"' if quoted else cell, sep))
         column += 1
         if sep != ",":
@@ -2488,7 +2535,7 @@ def redact_csv_to_dir(source, output_dir, args, vault, case):
     kind, _, map_file = vault.config(text_args)
     allow, deny = term_lists(text_args, vault, kind, map_file)
     han_fragments = _unique_han_fragments(cells)
-    names = set(column_names) | deny | labeled_names(raw)
+    names = set(column_names) | deny | labeled_names("\n".join(dict.fromkeys(raw.splitlines())))
     names.update(model_names(vault, text_args, "\n".join(han_fragments)))
     usage = new_usage()
     with vault.lock():

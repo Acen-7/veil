@@ -986,6 +986,100 @@ class CLITests(unittest.TestCase):
             self.assertIn("| 标题 | 备注 |  |", preview_md)
             self.assertNotIn("|  |  |  |", preview_md)
 
+    def test_csv_dict_dedup_preserves_column_context_usage_and_roundtrip(self):
+        # Identical cell text appearing in public, private, and standard columns
+        # must stay isolated by column context while deduplicating repeated rows.
+        row = f"星河示例有限公司,{NAME},{PHONE},ORD-2026-0001,联系人{NAME}，星河示例有限公司\n"
+        raw = "企业名称,姓名,手机号,订单号,备注\n" + row * 12
+        names = {NAME}
+        lengths = {len(NAME)}
+        mapping = CLI.Mapping()
+        usage = CLI.new_usage()
+        redacted = CLI.redact_csv_fields(raw, mapping, names, lengths, set(), usage)
+
+        lines = redacted.splitlines()
+        self.assertEqual(len(lines), 13)
+        for line in lines[1:]:
+            cols = line.split(",")
+            self.assertEqual(cols[0], "星河示例有限公司")  # public_field preserved
+            self.assertEqual(cols[1], "<<NAME_01>>")
+            self.assertEqual(cols[2], "<<PHONE_01>>")
+            self.assertTrue(cols[3].startswith("<<IDENT_"))  # PRIVATE_FIELDS masked
+            self.assertIn("<<NAME_01>>", cols[4])
+            self.assertNotIn(NAME, cols[4])
+            self.assertNotIn(PHONE, line)
+
+        counts = CLI.usage_counts(usage)
+        self.assertEqual(counts["NAME"], 24)
+        self.assertEqual(counts["PHONE"], 12)
+        self.assertEqual(counts["IDENT"], 12)
+        restored = CLI.restore_text(redacted, mapping, CLI.new_usage())
+        self.assertEqual(restored, raw)
+
+    def test_xlsx_dict_dedup_preserves_repeated_cells_and_usage(self):
+        ss_ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+        rows_xml = [
+            '<row r="1">'
+            '<c r="A1" t="inlineStr"><is><t>姓名</t></is></c>'
+            '<c r="B1" t="inlineStr"><is><t>手机号</t></is></c>'
+            '<c r="C1" t="inlineStr"><is><t>备注</t></is></c>'
+            '</row>'
+        ]
+        for idx in range(2, 27):
+            rows_xml.append(
+                f'<row r="{idx}">'
+                f'<c r="A{idx}" t="inlineStr"><is><t>{NAME}</t></is></c>'
+                f'<c r="B{idx}"><v>{PHONE}</v></c>'
+                f'<c r="C{idx}" t="inlineStr"><is><t>联系人：{NAME}</t></is></c>'
+                f'</row>'
+            )
+        parts = {
+            "[Content_Types].xml": (
+                f'<Types xmlns="{CONTENT}">'
+                '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+                '<Default Extension="xml" ContentType="application/xml"/>'
+                '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+                '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+                '</Types>'
+            ),
+            "_rels/.rels": f'<Relationships xmlns="{REL}"><Relationship Id="rId1" Type="{R}/officeDocument" Target="xl/workbook.xml"/></Relationships>',
+            "xl/_rels/workbook.xml.rels": (
+                f'<Relationships xmlns="{REL}">'
+                f'<Relationship Id="rId1" Type="{R}/worksheet" Target="worksheets/sheet1.xml"/>'
+                '</Relationships>'
+            ),
+            "xl/workbook.xml": f'<workbook xmlns="{ss_ns}" xmlns:r="{R}"><sheets><sheet name="明细" sheetId="1" r:id="rId1"/></sheets></workbook>',
+            "xl/worksheets/sheet1.xml": f'<worksheet xmlns="{ss_ns}"><sheetData>{"".join(rows_xml)}</sheetData></worksheet>',
+        }
+        with tempfile.TemporaryDirectory(prefix="veil-xlsx-dedup-") as td:
+            xlsx_path = Path(td) / "dup.xlsx"
+            with zipfile.ZipFile(xlsx_path, "w") as archive:
+                for member, content in parts.items():
+                    archive.writestr(member, content)
+            pkg = CLI.XlsxDocument(xlsx_path)
+            mapping = CLI.Mapping()
+            usage = CLI.new_usage()
+            pkg.redact(mapping, {NAME}, {len(NAME)}, set(), usage)
+            counts = CLI.usage_counts(usage)
+            self.assertEqual(counts["NAME"], 50)
+            self.assertEqual(counts["PHONE"], 25)
+            safe_out = Path(td) / "dup.safe.xlsx"
+            pkg.write(safe_out)
+            safe_rows = [list(r) for _, r in CLI.xlsx_sheets(safe_out)][0]
+            self.assertEqual(len(safe_rows), 26)
+            for r in safe_rows[1:]:
+                self.assertEqual(r[0], "<<NAME_01>>")
+                self.assertEqual(r[1], "<<PHONE_01>>")
+                self.assertEqual(r[2], "联系人：<<NAME_01>>")
+            restored_pkg = CLI.XlsxDocument(safe_out)
+            unmatched = restored_pkg.restore(mapping, CLI.new_usage())
+            self.assertEqual(unmatched, 0)
+            restored_out = Path(td) / "dup.restored.xlsx"
+            restored_pkg.write(restored_out)
+            restored_rows = [list(r) for _, r in CLI.xlsx_sheets(restored_out)][0]
+            expected_rows = [["姓名", "手机号", "备注"]] + [[NAME, PHONE, f"联系人：{NAME}"] for _ in range(25)]
+            self.assertEqual(restored_rows, expected_rows)
+
 
 if __name__ == "__main__":
     unittest.main()
