@@ -40,6 +40,9 @@ curl -fsSL https://raw.githubusercontent.com/Acen-7/veil/main/scripts/install.sh
 
 # CLI + MCP server + macOS menu bar app (Apple silicon)
 curl -fsSL https://raw.githubusercontent.com/Acen-7/veil/main/scripts/install.sh | bash -s -- --with-menubar
+
+# Include optional V2 loopback gateway CLI (`veil-v2`)
+curl -fsSL https://raw.githubusercontent.com/Acen-7/veil/main/scripts/install.sh | bash -s -- --with-v2
 ```
 
 Then download the 397 MB Q4 GGUF from the [HaS model repository](https://huggingface.co/xuanwulab/HaS_4.0_0.6B_GGUF/blob/main/has_4.0_0.6B_q4.gguf), place it beside [Modelfile.has-4.0-0.6b](Modelfile.has-4.0-0.6b) (inside `~/.local/share/veil` or your local checkout), and register the model. The template sets a 4,096-token context. Peak memory was approximately 915 MB on an Apple silicon reference configuration and varies by runtime and hardware.
@@ -109,6 +112,36 @@ The shield shows local Ollama and model status, operation counts, and recent aud
 
 To build just the app, run `bash menubar/build.sh`. Set `INSTALL_DIR` to change the app destination. With `--install-launchagent`, the build also writes `~/Library/LaunchAgents/dev.veil.app.plist` with the current `VEIL_HOME` when set. The installer generates the same file in menu bar mode. The agent is available at the next login.
 
+## Optional V2 Gateway (L2 Communication Customs)
+
+Veil also ships an optional modular loopback gateway package (`veil_v2`) for standard **Anthropic Messages** (`/v1/messages`) and **OpenAI Responses** (`/v1/responses`) API endpoints, without altering V1 CLI, MCP, or menu bar behavior:
+
+- **Transport**: Protocol-aware allowlist proxy with dual-view stable prefixes, protocol control-field preservation, origin-verified Thinking signatures and `previous_response_id`, and streaming SSE restoration separated from executable tool-call arguments. Unknown endpoints fail closed with `403` and zero upstream bytes.
+- **Engine**: Deterministic V1 rules + API secret and Chinese organization (`ORG`) rules + optional **AstrLink Guard INT8** (`CPUExecutionProvider` via `onnxruntime`, `tokenizers`, `numpy`) fast path + segment-hashed incremental cache + targeted Chinese compound-surname fallback to local Ollama `has-4.0-0.6b`.
+- **Authority**: Authenticated SQLite WAL vault (`0700`/`0600`, stdlib HKDF-SHA256 + Encrypt-then-MAC HMAC-SHA256, TTL purge), explainable Minimal Necessary Disclosure (MND) attribute lattice + weighted minimum hitting set, Capability & Destination Registry Sink Gate (blocking plaintext restoration into `bash`/`curl`/remote/unknown tools), SQLite WAL pre-send atomic risk reservation, and zero-plaintext rotating JSONL audit logs.
+- **Isolated Workers**: Subprocess adapter running V1 `.md`/`.txt`/`.csv`/`.xlsx`/`.docx`/`.ofd` redaction inside non-nested macOS Seatbelt with source SHA-256 immutability checks and an independent post-worker direct-ID verification gate.
+
+```sh
+# Install optional `veil-v2` launcher (V1 remains stdlib-only)
+bash scripts/install.sh --with-v2
+
+# Optional: install INT8 NER runtime in an isolated repo virtualenv and place AstrLink Guard INT8 weights
+# in ~/.local/share/veil/models/astrlink-guard/int8 (or point VEIL_V2_MODEL_DIR to them)
+python3 -m venv .venv && .venv/bin/pip install onnxruntime tokenizers numpy
+
+# Run local gateway, inspect sanitized status, revoke sessions, purge expired vault entries, or inspect audit
+veil-v2 serve --listen 127.0.0.1:8787 --upstream https://api.anthropic.com --vault-dir ~/.local/state/veil-v2
+veil-v2 status --url http://127.0.0.1:8787
+veil-v2 revoke --url http://127.0.0.1:8787 --vault-dir ~/.local/state/veil-v2
+veil-v2 purge --vault-dir ~/.local/state/veil-v2
+veil-v2 audit --vault-dir ~/.local/state/veil-v2
+```
+
+**Capability boundaries**:
+- **L1 Data Airlock** (`veil-redact`, `veil-mcp`, `Veil.app`): covers explicitly processed files, tables, and clipboard payloads.
+- **L2 Communication Customs** (`veil-v2`): covers supported standard API requests routed through the loopback gateway; personal OAuth/subscription channels are intentionally not proxied or MITM'd.
+- **Optional L2+ Direct Socket Fence** (`veil_v2.fence`): opt-in macOS Seatbelt helper blocking direct TCP/UDP/DNS egress from child processes while permitting the loopback gateway port. It is **not** full OS-level L3 isolation (clipboard IPC and local/synced-folder writes remain open, and macOS `sandbox-exec` cannot nest inside harnesses that apply their own inner Seatbelt sandbox).
+
 ## Security boundaries
 
 - Local Ollama requests stay on loopback, bypass proxies, and reject redirects. Veil serializes access with a vault lock. If required model detection fails, the operation stops. Explicit `--regex-only` or MCP `regex_only=true` skips model detection and can miss unlabeled names.
@@ -120,6 +153,7 @@ To build just the app, run `bash menubar/build.sh`. Set `INSTALL_DIR` to change 
 
 ```sh
 python3 -B -W error -m unittest discover -s tests -v
+python3 -B -m unittest discover -s tests_v2 -v
 bash menubar/self-test.sh
 ```
 

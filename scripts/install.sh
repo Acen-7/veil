@@ -2,18 +2,19 @@
 set -euo pipefail
 
 usage() {
-    printf 'Usage: %s [--with-menubar]\n' "${0:-install.sh}"
+    printf 'Usage: %s [--with-menubar] [--with-v2]\n' "${0:-install.sh}"
 }
 
 with_menubar=false
-case "${1:-}" in
-    --with-menubar) with_menubar=true; shift ;;
-    -h|--help) usage; exit 0 ;;
-esac
-if [[ $# -ne 0 ]]; then
-    usage >&2
-    exit 2
-fi
+with_v2=false
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --with-menubar) with_menubar=true; shift ;;
+        --with-v2) with_v2=true; shift ;;
+        -h|--help) usage; exit 0 ;;
+        *) usage >&2; exit 2 ;;
+    esac
+done
 
 if "$with_menubar" && [[ "$(uname -s)" != Darwin || "$(uname -m)" != arm64 ]]; then
     printf 'The menu bar app requires Apple silicon macOS.\n' >&2
@@ -59,6 +60,9 @@ if [[ -z "$repo" ]]; then
 fi
 
 chmod +x "$repo/local_redact.py" "$repo/safe_redact_mcp.py"
+if [[ -f "$repo/scripts/veil-v2" ]]; then
+    chmod +x "$repo/scripts/veil-v2"
+fi
 bin="$HOME/.local/bin"
 mkdir -p -- "$bin"
 
@@ -83,11 +87,17 @@ install_link() {
 
 check_link "$repo/local_redact.py" "$bin/veil-redact"
 check_link "$repo/safe_redact_mcp.py" "$bin/veil-mcp"
+if "$with_v2"; then
+    check_link "$repo/scripts/veil-v2" "$bin/veil-v2"
+fi
 if "$with_menubar"; then
     /bin/bash "$repo/menubar/build.sh" --install-launchagent
 fi
 install_link "$repo/local_redact.py" "$bin/veil-redact"
 install_link "$repo/safe_redact_mcp.py" "$bin/veil-mcp"
+if "$with_v2"; then
+    install_link "$repo/scripts/veil-v2" "$bin/veil-v2"
+fi
 
 printf 'Veil checkout: %s\n' "$repo"
 case ":${PATH:-}:" in

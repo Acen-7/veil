@@ -48,6 +48,9 @@ curl -fsSL https://raw.githubusercontent.com/Acen-7/veil/main/scripts/install.sh
 
 # 同时安装 macOS 状态栏应用（Apple 芯片）
 curl -fsSL https://raw.githubusercontent.com/Acen-7/veil/main/scripts/install.sh | bash -s -- --with-menubar
+
+# 同时安装可选 V2 本地网关命令行（`veil-v2`）
+curl -fsSL https://raw.githubusercontent.com/Acen-7/veil/main/scripts/install.sh | bash -s -- --with-v2
 ```
 
 接着从 [HaS 模型仓库](https://huggingface.co/xuanwulab/HaS_4.0_0.6B_GGUF/blob/main/has_4.0_0.6B_q4.gguf) 下载 397 MB 的 Q4 GGUF，放在 [Modelfile.has-4.0-0.6b](Modelfile.has-4.0-0.6b) 同目录（`~/.local/share/veil` 或本地仓库目录）并创建模型。模板将上下文设为 4,096 token。Apple 芯片参考配置的峰值内存约为 915 MB，实际占用随硬件和运行环境变化。
@@ -117,6 +120,36 @@ open "$HOME/Applications/Veil.app"
 
 单独编译可运行 `bash menubar/build.sh`，用 `INSTALL_DIR` 更改安装位置。传入 `--install-launchagent` 时，构建脚本生成 `~/Library/LaunchAgents/dev.veil.app.plist`，并写入当前已设置的 `VEIL_HOME`。一键安装的状态栏模式也会生成该文件，登录项于下次登录时生效。
 
+## 可选 V2 网关（L2 通信海关）
+
+Veil 同时提供可选的模块化本地回环网关 `veil_v2`，面向标准 **Anthropic Messages**（`/v1/messages`）与 **OpenAI Responses**（`/v1/responses`）API 通道，完全不改变现有 V1 CLI、MCP 与状态栏应用的使用方式与零依赖特性：
+
+- **Transport**：协议感知白名单代理、双视图稳定前缀、控制元数据保护、来源注册的 Thinking 签名与 `previous_response_id` 校验，以及展示流与可执行工具参数隔离的 SSE 流式还原；未知路径直接 `403` 阻断且零字节外发。
+- **Engine**：V1 确定性规则 + 密钥与中文机构名（`ORG`）规则 + 可选 **AstrLink Guard INT8**（`CPUExecutionProvider`，依赖 `onnxruntime` / `tokenizers` / `numpy`）快路径 + 段哈希增量缓存 + 中文复姓靶向触发本机 Ollama `has-4.0-0.6b` 深度复核。
+- **Authority**：标准库加密持久化 SQLite WAL 映射库（`0700`/`0600`、HKDF-SHA256 + Encrypt-then-MAC HMAC-SHA256、TTL 过期清理）、属性精度格 + 加权最小击中集最小披露（MND）、能力与去向注册表 Sink Gate（禁止向 `bash`/`curl`/远程/未知工具注入真值）、SQLite WAL 发送前原子风险预留与零明文自动轮转 JSONL 审计日志。
+- **隔离 Worker**：通过非嵌套 macOS Seatbelt 隔离调用 V1 文档/表格处理（`.md`/`.txt`/`.csv`/`.xlsx`/`.docx`/`.ofd`），核验原件 SHA-256 零改动并在发布前执行独立直接标识复验门控。
+
+```sh
+# 安装可选 `veil-v2` 启动入口（V1 默认仍保持纯标准库零依赖）
+bash scripts/install.sh --with-v2
+
+# 可选：在仓库独立虚拟环境安装 INT8 识别运行时，并将 AstrLink Guard INT8 权重放在
+# ~/.local/share/veil/models/astrlink-guard/int8（或通过 VEIL_V2_MODEL_DIR 指定路径）
+python3 -m venv .venv && .venv/bin/pip install onnxruntime tokenizers numpy
+
+# 启动本地网关、查看零明文状态、紧急吊销、清理过期映射或汇总审计
+veil-v2 serve --listen 127.0.0.1:8787 --upstream https://api.anthropic.com --vault-dir ~/.local/state/veil-v2
+veil-v2 status --url http://127.0.0.1:8787
+veil-v2 revoke --url http://127.0.0.1:8787 --vault-dir ~/.local/state/veil-v2
+veil-v2 purge --vault-dir ~/.local/state/veil-v2
+veil-v2 audit --vault-dir ~/.local/state/veil-v2
+```
+
+**能力与信任边界**：
+- **L1 数据气闸**（`veil-redact`、`veil-mcp`、`Veil.app`）：覆盖显式经 Veil 处理的文件、表格与剪贴板内容。
+- **L2 通信海关**（`veil-v2`）：覆盖经本地网关路由的受支持标准 API 请求；严格不代理/MITM 个人 OAuth 订阅通道。
+- **可选 L2+ 直连套接字围栏**（`veil_v2.fence`）：可选 macOS Seatbelt 辅助配置，阻断子进程直连 TCP/UDP/DNS 并仅放行本地网关端口；**不宣称**完整系统级 L3 隔离（剪贴板 IPC 与本地/同步盘写入仍开放，且 macOS `sandbox-exec` 不可与内置沙箱嵌套）。
+
 ## 安全边界
 
 - Ollama 请求限于回环地址，禁用代理和重定向。Veil 使用映射库锁串行化访问。所需模型识别失败时停止操作。显式选择 `--regex-only` 或 MCP 的 `regex_only=true` 会跳过模型识别，可能漏掉无标签人名。
@@ -128,6 +161,7 @@ open "$HOME/Applications/Veil.app"
 
 ```sh
 python3 -B -W error -m unittest discover -s tests -v
+python3 -B -m unittest discover -s tests_v2 -v
 bash menubar/self-test.sh
 ```
 

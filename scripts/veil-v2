@@ -1,0 +1,23 @@
+#!/bin/sh
+set -eu
+
+# Resolve symlinks so ~/.local/bin/veil-v2 finds the Veil checkout cleanly.
+target="$0"
+while [ -L "$target" ]; do
+    link="$(readlink "$target")"
+    case "$link" in
+        /*) target="$link" ;;
+        *) target="$(dirname "$target")/$link" ;;
+    esac
+done
+repo="$(cd -- "$(dirname -- "$target")/.." && pwd -P)"
+
+if [ -n "${VEIL_V2_PYTHON:-}" ]; then
+    py="$VEIL_V2_PYTHON"
+elif [ -x "$repo/.venv/bin/python" ]; then
+    py="$repo/.venv/bin/python"
+else
+    py="python3"
+fi
+
+PYTHONPATH="$repo${PYTHONPATH:+:$PYTHONPATH}" exec "$py" -m veil_v2 "$@"

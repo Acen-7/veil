@@ -6,3 +6,20 @@ __pycache__/
 *.swp
 *.gguf
 .veil.*
+
+# V2 local handoff, private data, model weights, virtualenvs, and raw captures
+Veil_V2_Handoff
+.venv
+research/v2/local_private
+research/v2/models_cache
+research/v2/raw
+*.onnx
+*.onnx_data
+*.bin
+*.safetensors
+*.pt
+*.pcap
+*.pcapng
+*.key
+*.pem
+

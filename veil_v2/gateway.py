@@ -1,0 +1,353 @@
+"""Loopback HTTP gateway for standard Anthropic and OpenAI API requests."""
+
+from collections import Counter
+from contextlib import contextmanager
+import hmac
+import http.client
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import ipaddress
+import os
+import secrets
+import socket
+import sqlite3
+from threading import BoundedSemaphore, Lock
+from time import monotonic
+from urllib.parse import urlsplit
+
+from .authority import COMMITTED_SENT, RELEASED, UNCERTAIN_COUNTED, Rejected, SinkRejected, TOKEN, require
+from .config import LOOPBACK
+from .engine import DetectionError, DetectorBusy
+from .transport import MAX_BODY, MESSAGES, RESPONSES, Transport, endpoint, wire
+
+OFFICIAL = {"api.anthropic.com": MESSAGES, "api.openai.com": RESPONSES}
+PASS_HEADERS = {"anthropic-version", "anthropic-beta", "openai-beta"}
+CONTROL_FILE = "control.token"
+CLIENT_TIMEOUT = 15
+UPSTREAM_TIMEOUT = 20
+
+
+class Upstream:
+    @staticmethod
+    def validate_url(url):
+        require(type(url) is str and url.isascii() and all(ord(c) > 32 for c in url)
+                and "\\" not in url and "?" not in url and "#" not in url, "unapproved_upstream")
+        parsed = urlsplit(url)
+        host = parsed.hostname
+        if host == "localhost":
+            host = "127.0.0.1"
+        try:
+            loopback = ipaddress.ip_address(host).is_loopback
+        except ValueError:
+            loopback = False
+        require(parsed.scheme in ("http", "https") and
+                (loopback or (host in OFFICIAL and parsed.scheme == "https" and parsed.port in (443, None)))
+                and parsed.path in ("", "/", "/v1", "/v1/") and not parsed.query and not parsed.fragment
+                and parsed.username is None and parsed.password is None, "unapproved_upstream")
+        require(parsed.port != 0, "unapproved_upstream")
+        return parsed, host, loopback
+
+    def __init__(self, url, *, api_key=None, timeout=UPSTREAM_TIMEOUT):
+        parsed, host, loopback = self.validate_url(url)
+        if not loopback:
+            prefix = "sk-ant-api" if host == "api.anthropic.com" else "sk-"
+            require(isinstance(api_key, str) and api_key.startswith(prefix)
+                    and api_key.isascii() and not any(c.isspace() for c in api_key), "standard_api_key_required")
+        self.host = host
+        self.authority = f"[{host}]" if ":" in host else host
+        self.port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        self.scheme = parsed.scheme
+        self.key = api_key
+        self.timeout = timeout
+
+    def recipient(self, protocol):
+        require(self.host not in OFFICIAL or OFFICIAL[self.host] == protocol, "protocol_upstream_mismatch")
+        return f"{self.scheme}://{self.authority}:{self.port}{protocol}"
+
+    def headers(self, request_headers, protocol):
+        headers = {"Content-Type": "application/json", "Accept-Encoding": "identity", "Connection": "close"}
+        for name in PASS_HEADERS:
+            values = request_headers.get_all(name, [])
+            require(len(values) <= 1 and all("\r" not in v and "\n" not in v for v in values), "invalid_api_header")
+            if values:
+                headers[name] = values[0]
+        if self.key:
+            if protocol == MESSAGES:
+                headers["x-api-key"] = self.key
+            else:
+                headers["Authorization"] = "Bearer " + self.key
+        if protocol == MESSAGES:
+            headers.setdefault("anthropic-version", "2023-06-01")
+        return headers
+
+    def send(self, ledger, decision, recipient, path, payload, headers, *, on_allow=None, on_uncertain=None):
+        # The target passed to the claim is derived from the actual configured
+        # socket, never an inbound header or a caller-chosen recipient.
+        require(self.recipient(endpoint(path)) == recipient, "recipient_destination_mismatch")
+        cls = http.client.HTTPSConnection if self.scheme == "https" else http.client.HTTPConnection
+        connection = cls(self.host, self.port, timeout=self.timeout)
+        try:
+            try:
+                connection.connect()
+            except OSError:
+                ledger.finish(decision, RELEASED, zero_byte_connect_failure=True)
+                raise
+            try:
+                with ledger.send_claim(decision, recipient, payload):
+                    if on_allow is not None:
+                        on_allow()
+                    connection.request("POST", path, body=payload, headers=headers)
+                response = connection.getresponse()
+                require(response.getheader("Content-Encoding", "identity").lower() == "identity", "upstream_encoding")
+                status = response.status
+                content_type = response.getheader("Content-Type", "").split(";", 1)[0].lower()
+                chunks = []
+                total = 0
+                while True:
+                    chunk = response.read1(8192)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    require(total <= MAX_BODY, "upstream_body_limit")
+                    chunks.append(chunk)
+                require(response.length in (None, 0), "incomplete_upstream_body")
+            except BaseException:
+                ledger.finish(decision, UNCERTAIN_COUNTED)
+                if on_uncertain is not None:
+                    on_uncertain()
+                raise
+            ledger.finish(decision, COMMITTED_SENT)
+            return status, content_type, chunks
+        finally:
+            connection.close()
+
+
+class Gateway(ThreadingHTTPServer):
+    # Wait for in-flight handlers before tearing down the ledger and vault.
+    daemon_threads = False
+
+    def __init__(self, address, upstream, engine, ledger, *, protocol="auto", workers=8,
+                 vault=None, audit=None, control_token=None, config=None):
+        require(address[0] in LOOPBACK, "gateway_must_bind_loopback")
+        require(protocol in ("auto", "openai", "anthropic"), "unknown_protocol")
+        host = "127.0.0.1" if address[0] == "localhost" else address[0]
+        if host == "::1":
+            self.address_family = socket.AF_INET6
+        self.upstream = upstream
+        self.transport = Transport(engine, ledger, vault=vault)
+        self.mode = protocol
+        self.config = config
+        self.audit = audit
+        self.control_token = control_token
+        self.started = monotonic()
+        self.pending_signal = False
+        self.workers = BoundedSemaphore(workers)
+        self.active_turns = set()
+        self.session_lock = Lock()
+        super().__init__((host, address[1]), Handler)
+
+    def record(self, event, **fields):
+        if self.audit is not None:
+            self.audit.log(event, **fields)
+
+    def revoke(self, reason, **fields):
+        with self.transport.lock:
+            epoch = self.transport.revoke()
+            self.record("POLICY_REVOKED", policy_epoch=epoch, reason_code=reason, **fields)
+            return epoch
+
+    def service_actions(self):
+        if self.pending_signal:
+            self.pending_signal = False
+            self.revoke("sighup")
+
+    def status(self):
+        with self.transport.lock:
+            self.transport._refresh()
+            policy_epoch = self.transport.epoch
+            sessions = len(self.transport.sessions)
+            prefixes = sum(len(session.histories) for session in self.transport.sessions.values())
+            vault_stats = self.transport.vault.stats()
+        protocols = [name for name in (MESSAGES, RESPONSES)
+                     if self.mode in ("auto", "anthropic" if name == MESSAGES else "openai")
+                     and OFFICIAL.get(self.upstream.host, name) == name]
+        return {"uptime_seconds": monotonic() - self.started, "protocol_allowlist": protocols,
+                "policy_epoch": policy_epoch, "vault": vault_stats,
+                "engine": self.transport.engine.stats(), "prefix_cache": {"sessions": sessions, "entries": prefixes},
+                "audit": self.audit.summarize() if self.audit is not None else {}}
+
+    @contextmanager
+    def session_turn(self, session, recipient):
+        key = (session, recipient)
+        with self.session_lock:
+            require(key not in self.active_turns, "session_busy")
+            self.active_turns.add(key)
+        try:
+            yield
+        finally:
+            with self.session_lock:
+                self.active_turns.remove(key)
+
+    def handle_error(self, request, client_address):
+        # The standard handler writes unsanitized exception details to stderr.
+        return
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def setup(self):
+        self.request.settimeout(CLIENT_TIMEOUT)
+        self.request_id = secrets.token_hex(16)
+        self.started = monotonic()
+        self.audit_fields = {}
+        super().setup()
+
+    def log_message(self, *_):
+        return
+
+    def record(self, event, **fields):
+        self.server.record(event, request_id=self.request_id, latency_ms=(monotonic() - self.started) * 1000,
+                           **(self.audit_fields | fields))
+
+    def send_error(self, _code, _message=None, _explain=None):
+        self.reject(403, "method_or_request_forbidden")
+
+    def reply(self, status, content_type, payload):
+        self.close_connection = True
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("X-Veil-Request-Id", self.request_id)
+        self.send_header("Connection", "close")
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(payload)
+
+    def json_reply(self, status, data):
+        self.reply(status, "application/json", wire(data))
+
+    def reject(self, status, code, *, event="EGRESS_BLOCK"):
+        try:
+            self.record(event, reason_code=code, status_code=status)
+        except (OSError, ValueError):
+            status, code = 503, "gateway_io_failed"
+        self.json_reply(status, {"error": {"type": code, "message": code}})
+
+    def handle_expect_100(self):
+        self.reject(403, "expect_unsupported")
+        return False
+
+    def exact_path(self):
+        # BaseHTTPRequestHandler normalizes leading slashes.
+        return self.requestline.split()[1]
+
+    def do_GET(self):
+        path = self.exact_path()
+        try:
+            if path == "/healthz":
+                self.json_reply(200, {"ok": True, "policy_epoch": self.server.transport.ledger.epoch(),
+                                      "engine": self.server.transport.engine.stats()})
+            elif path == "/v2/status":
+                self.json_reply(200, self.server.status())
+            else:
+                self.reject(403, "endpoint_forbidden")
+        except (OSError, sqlite3.Error):
+            self.reject(503, "gateway_io_failed")
+
+    def do_POST(self):
+        path = self.exact_path()
+        if path == "/v2/revoke":
+            self.control()
+            return
+        try:
+            protocol = endpoint(path, self.server.mode)
+            recipient = self.server.upstream.recipient(protocol)
+        except Rejected:
+            self.reject(403, "endpoint_forbidden")
+            return
+        self.audit_fields.update(protocol=protocol, recipient={
+            "api.anthropic.com": "anthropic", "api.openai.com": "openai",
+        }.get(self.server.upstream.host, "loopback"))
+        if not self.server.workers.acquire(blocking=False):
+            self.reject(429, "gateway_busy")
+            return
+        try:
+            self.adjudicate(protocol, recipient)
+        except DetectorBusy:
+            self.reject(429, "detector_busy")
+        except DetectionError:
+            self.reject(503, "detector_failed")
+        except (Rejected, ValueError, TypeError, KeyError, RecursionError, IndexError, AttributeError):
+            self.reject(400, "request_rejected")
+        except (http.client.HTTPException, OSError, sqlite3.Error):
+            self.reject(502, "gateway_io_failed")
+        finally:
+            self.server.workers.release()
+
+    def control(self):
+        tokens = self.headers.get_all("X-Veil-Control-Token", [])
+        expected = self.server.control_token
+        if (expected is None or len(tokens) != 1 or not tokens[0].isascii()
+                or not hmac.compare_digest(tokens[0], expected)
+                or self.headers.get_all("Content-Length", []) not in ([], ["0"])
+                or self.headers.get_all("Transfer-Encoding")):
+            self.reject(403, "control_forbidden")
+            return
+        try:
+            epoch = self.server.revoke("control_request", request_id=self.request_id, status_code=200)
+        except (OSError, ValueError, sqlite3.Error):
+            self.reject(503, "gateway_io_failed")
+            return
+        self.json_reply(200, {"ok": True, "policy_epoch": epoch})
+
+    def adjudicate(self, protocol, recipient):
+        h = self.headers
+        lengths = h.get_all("Content-Length", [])
+        sessions = h.get_all("X-Veil-Session", [])
+        require(len(lengths) == 1 and lengths[0].isascii() and lengths[0].isdecimal() and len(lengths[0]) <= 8
+                and not h.get_all("Transfer-Encoding") and h.get("Content-Encoding", "identity") == "identity"
+                and h.get_content_type() == "application/json" and len(sessions) <= 1, "invalid_request_framing")
+        size = int(lengths[0])
+        require(0 < size <= MAX_BODY, "request_body_limit")
+        raw = self.rfile.read(size)
+        require(len(raw) == size, "incomplete_request")
+        session = sessions[0] if sessions else "default"
+        transport = self.server.transport
+        upstream = self.server.upstream
+        headers = upstream.headers(h, protocol)
+        with self.server.session_turn(session, recipient):
+            prepared = transport.prepare(protocol, raw, session, recipient, request_id=self.request_id)
+            aliases = (TOKEN.fullmatch(token)[1].rsplit("_", 1)[0] for token in prepared.plan.aliases)
+            self.audit_fields.update(policy_epoch=prepared.decision.policy_epoch,
+                                     payload_sha256=prepared.decision.payload_sha256,
+                                     entity_counts=dict(Counter(aliases)))
+            try:
+                status, content_type, chunks = upstream.send(
+                    transport.ledger, prepared.decision, recipient, self.path, prepared.payload, headers,
+                    on_allow=lambda: self.record("EGRESS_ALLOW"),
+                    on_uncertain=lambda: self.record("UNCERTAIN_COUNTED", reason_code="send_uncertain"),
+                )
+                if status != 200 or content_type not in {"text/event-stream", "application/json"}:
+                    self.reject(502, "upstream_rejected")
+                    return
+                payload = transport.accept(prepared, chunks, streaming=content_type == "text/event-stream")
+            except SinkRejected:
+                self.reject(502, "sink_rejected", event="SINK_DENIED")
+                return
+            except (Rejected, ValueError, TypeError, KeyError, IndexError, AttributeError, RecursionError,
+                    http.client.HTTPException, OSError, sqlite3.Error):
+                self.reject(502, "upstream_response_rejected")
+                return
+            self.reply(status, content_type, payload)
+
+
+def main():
+    # Retain the original Gate 2 module entry point.
+    import sys
+
+    from .cli import main as cli_main
+    return cli_main(["serve", *sys.argv[1:]])
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
