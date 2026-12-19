@@ -7,7 +7,7 @@ import re
 from threading import RLock
 
 from .authority import LATTICE, PlaceholderStream, Rejected, Scope, SinkGate, SinkRejected, Vault, attribute, require
-from .engine import DIRECT_IDS, rules
+from .engine import DIRECT_IDS, Span, rules
 
 RESPONSES = "/v1/responses"
 MESSAGES = "/v1/messages"
@@ -298,6 +298,15 @@ class RequestPlan:
         require(pattern.fullmatch(value), "unsafe_protocol_identifier")
         return value
 
+    def responses_function_name(self, value):
+        if type(value) is str and value == "spawn_agent":
+            # Codex publishes this exact name. AstrLink mislabels the full name as IDENT.
+            spans = self.transport.engine.detect(value, policy_version=self.session.epoch)
+            false_positive = (Span(0, len(value), "IDENT"),)
+            require(not spans or (spans == false_positive and not rules(value)), "sensitive_identifier_rejected")
+            return value
+        return self.identifier(value)
+
     def data(self, value, location):
         if isinstance(value, dict):
             result = {}
@@ -408,8 +417,8 @@ class RequestPlan:
 
             fields.update(type=enum("namespace"), tools=members)
             return object_fields(tool, fields, {"type", "name", "tools"})
-        fields.update(type=enum("function"), parameters=lambda v: self.schema(v, f"{location}.schema"),
-                      strict=boolean)
+        fields.update(type=enum("function"), name=self.responses_function_name, strict=boolean,
+                      parameters=lambda v: self.schema(v, f"{location}.schema"))
         return object_fields(tool, fields, {"type", "name", "parameters"})
 
     def tools(self, value):
@@ -440,7 +449,8 @@ class RequestPlan:
         if name == "tools":
             return self.tools(value)
         if name == "tool_choice":
-            return tool_choice(value, self.protocol, self.identifier)
+            validate_name = self.responses_function_name if self.protocol == RESPONSES else self.identifier
+            return tool_choice(value, self.protocol, validate_name)
         if name == "text":
             return object_fields(value, {
                 "verbosity": enum("low", "medium", "high"),
@@ -521,7 +531,7 @@ class RequestPlan:
 
     def response_fields(self, value, *names):
         validators = {
-            "id": self.identifier, "call_id": self.identifier, "name": self.identifier,
+            "id": self.identifier, "call_id": self.identifier, "name": self.responses_function_name,
             "namespace": self.identifier,
             "status": enum("in_progress", "completed", "incomplete"),
             "phase": enum("commentary", "final_answer"),

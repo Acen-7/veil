@@ -617,6 +617,51 @@ class Gate2(unittest.TestCase):
                     self.assertEqual(post(gateway.server_port, RESPONSES, request)[0], 400)
             self.assertEqual((cloud.captures, ledger.entries()), ([], []))
 
+    def test_spawn_agent_compatibility_is_limited_to_responses_function_names(self):
+        name = "spawn_agent"
+        similar_name = "spawn_agent_backup"
+
+        def fixture_ner(text):
+            return [Span(0, len(text), "IDENT")] if text in (name, similar_name) else []
+
+        engine = Engine(ner=fixture_ner, enable_has_fallback=False)
+        tool = {"type": "function", "name": name, "parameters": {"type": "object"}, "description": EMAIL}
+        choice = {"type": "function", "name": name}
+        request = request_for(RESPONSES, "fixture", tools=[tool], tool_choice=choice)
+        request["input"].extend([
+            {"type": "function_call", "call_id": "call_fixture", "name": name,
+             "arguments": wire({"value": EMAIL}).decode()},
+            {"type": "function_call_output", "call_id": "call_fixture", "output": "fixture"},
+        ])
+        namespace = {"type": "namespace", "name": "collaboration", "tools": [tool]}
+        with loopback(engine) as (gateway, cloud, ledger, _):
+            self.assertEqual(post(gateway.server_port, RESPONSES, request)[0], 200)
+            nested = request_for(RESPONSES, "fixture", tools=[namespace])
+            self.assertEqual(post(gateway.server_port, RESPONSES, nested, session="nested-fixture")[0], 200)
+            self.assert_wire_clean(cloud.captures)
+            sent = json.loads(cloud.captures[0][2])
+            self.assertEqual(sent["tools"][0]["name"], name)
+            self.assertEqual(sent["tool_choice"], choice)
+            self.assertEqual(sent["input"][1]["name"], name)
+            self.assertEqual(json.loads(cloud.captures[1][2])["tools"][0]["tools"][0]["name"], name)
+
+            count = len(ledger.entries())
+            blocked = [
+                {"metadata": {name: "fixture"}},
+                {"tools": [dict(tool, parameters={"properties": {name: {"type": "string"}}})]},
+                {"tools": [dict(namespace, name=name)]},
+                {"tools": [dict(tool, name=similar_name)]},
+                {"tool_choice": dict(choice, name=similar_name)},
+            ]
+            for controls in blocked:
+                with self.subTest(controls=controls):
+                    rejected = request_for(RESPONSES, "fixture", **controls)
+                    self.assertEqual(post(gateway.server_port, RESPONSES, rejected, session="blocked-tools")[0], 400)
+            anthropic = request_for(MESSAGES, "fixture", tools=[{"name": name, "input_schema": {}}])
+            self.assertEqual(post(gateway.server_port, MESSAGES, anthropic)[0], 400)
+            self.assertEqual(len(cloud.captures), 2)
+            self.assertEqual(len(ledger.entries()), count)
+
     def test_proxy_requires_client_credentials(self):
         with loopback(self.engine) as (gateway, cloud, ledger, _):
             for path in (MESSAGES, RESPONSES):
@@ -892,8 +937,7 @@ class Gate2(unittest.TestCase):
                                "-c", 'model_providers.veil_fixture.wire_api="responses"',
                                "-c", 'model_providers.veil_fixture.env_key="VEIL_FIXTURE_KEY"',
                                "-c", "approval_policy='never'", "-c", "features.hooks=false",
-                               # The live detector flags the optional spawn_agent tool name.
-                               "-c", "features.multi_agent=false",
+                               "-c", "features.multi_agent=true",
                                "-c", "mcp_servers={}"]),
             ]
             for label, command in cases:
@@ -909,6 +953,8 @@ class Gate2(unittest.TestCase):
                     self.assertEqual(proc.returncode, 0, (proc.stdout + proc.stderr)[-3500:].replace(str(ROOT), "<workspace>"))
                     self.assertTrue(captures)
                     self.assert_wire_clean(captures)
+                    if label == "Codex CLI":
+                        self.assertIn(b'"name":"spawn_agent"', captures[0][2])
                     self.assertIn("回显 ", proc.stdout)
                     for secret in SECRETS:
                         self.assertIn(secret, proc.stdout)
