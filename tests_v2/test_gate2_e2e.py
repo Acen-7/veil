@@ -38,6 +38,7 @@ ID += "10X98765432"[sum(int(x) * w for x, w in zip(ID, (7, 9, 10, 5, 8, 4, 2, 1,
 PHONE = "13000000000"
 EMAIL = "gate2@veil.invalid"
 SECRET = "sk-synth-fixture-only-000"
+CLIENT_KEY = "fixture-client-a"
 SECRETS = (NAME, ORG, ID, PHONE, EMAIL, SECRET)
 PROMPT = f"合成资料。请联系{NAME}，身份证号：{ID}，电话：{PHONE}，邮箱：{EMAIL}，单位：{ORG}，密钥：{SECRET}。"
 PLACEHOLDER = re.compile(r"\[\[[A-Z_]+_[0-9]{3,}\]\]")
@@ -159,6 +160,8 @@ class MockCloud(BaseHTTPRequestHandler):
         text = "回显 " + token
         if "SYNTHETIC_HARNESS" in serialized:
             text = "回显 " + " ".join(dict.fromkeys(PLACEHOLDER.findall(serialized)))
+        if getattr(self.server, "forced_text", None) is not None:
+            text = self.server.forced_text
         if model == "unknown-token":
             text = "回显 [[PERSON_99999]]"
         if model == "broken-token":
@@ -227,12 +230,15 @@ def loopback(engine, *, policy=None):
             ledger.close()
 
 
-def post(port, path, data, session="case-fixture"):
+def post(port, path, data, session="case-fixture", *, auth=None, extra_headers=None):
+    headers = {"Content-Type": "application/json"}
+    headers.update({"x-api-key": CLIENT_KEY} if auth is None else auth)
+    if session is not None:
+        headers["X-Veil-Case"] = session
+    headers.update(extra_headers or {})
     connection = HTTPConnection("127.0.0.1", port, timeout=25)
     try:
-        connection.request("POST", path, data if isinstance(data, bytes) else wire(data), {
-            "Content-Type": "application/json", "X-Veil-Session": session,
-        })
+        connection.request("POST", path, data if isinstance(data, bytes) else wire(data), headers)
         response = connection.getresponse()
         return response.status, response.read()
     finally:
@@ -414,8 +420,11 @@ class Gate2(unittest.TestCase):
                     {"type": "input_file", "file_id": file_id},
                 ]}])
                 if file_id == "file-trusted":
-                    gateway.transport.register_file("file-case", gateway.upstream.recipient(RESPONSES), file_id)
+                    gateway.transport.register_file("file-case", gateway.upstream.recipient(RESPONSES), file_id,
+                                                    client_id=gateway.client_id(CLIENT_KEY))
                     self.assertEqual(post(port, RESPONSES, body, "file-case")[0], 200)
+                    self.assertEqual(post(port, RESPONSES, body, "file-case",
+                                          auth={"X-Veil-Client-Token": "fixture-client-b"})[0], 400)
                 self.assertEqual(post(port, RESPONSES, body, "foreign")[0], 400)
             self.assertEqual(len(cloud.captures), before + 1)
             self.assertEqual(post(port, RESPONSES, request_for(RESPONSES))[0], 200)
@@ -462,6 +471,139 @@ class Gate2(unittest.TestCase):
         with loopback(FailedEngine()) as (gateway, cloud, ledger, _):
             self.assertEqual(post(gateway.server_port, RESPONSES, request_for(RESPONSES))[0], 503)
             self.assertEqual((cloud.captures, ledger.entries()), ([], []))
+
+    def test_request_free_text_fields_are_adjudicated(self):
+        schema = {
+            "type": "object", "properties": {
+                "contact": {"type": "string", "description": f"Contact: {EMAIL}", "enum": ["direct", "remote"]},
+            }, "required": ["contact"], "additionalProperties": False,
+        }
+        with loopback(self.engine) as (gateway, cloud, ledger, _):
+            for path, schema_key in ((RESPONSES, "parameters"), (MESSAGES, "input_schema")):
+                tool = {"name": "notify", "description": f"Phone: {PHONE}", schema_key: schema}
+                fields = {"metadata": {"contact": EMAIL, "numeric": 42, "enabled": True}, "tools": [tool]}
+                if path == RESPONSES:
+                    tool["type"] = "function"
+                    fields.update(client_metadata={"owner": f"姓名：{NAME}。"}, user=EMAIL)
+                status, _ = post(gateway.server_port, path, request_for(path, "fixture", **fields))
+                self.assertEqual(status, 200)
+                self.assert_wire_clean(cloud.captures)
+                sent = json.loads(cloud.captures[-1][2])
+                self.assertRegex(sent["metadata"]["contact"], r"^\[\[EMAIL_\d+\]\]$")
+                self.assertEqual(sent["metadata"]["numeric"], 42)
+                self.assertIs(sent["metadata"]["enabled"], True)
+                tool_sent = sent["tools"][0]
+                self.assertEqual(tool_sent["name"], "notify")
+                self.assertIn("[[PHONE_", tool_sent["description"])
+                nested = tool_sent[schema_key]
+                self.assertEqual(nested["required"], schema["required"])
+                self.assertEqual(nested["properties"]["contact"]["enum"], ["direct", "remote"])
+                self.assertIn("[[EMAIL_", nested["properties"]["contact"]["description"])
+                if path == RESPONSES:
+                    self.assertIn("[[EMAIL_", sent["user"])
+                    self.assertIn("[[PERSON_", sent["client_metadata"]["owner"])
+            self.assertTrue(all(row[1] == COMMITTED_SENT for row in ledger.entries()))
+            self.assertTrue(all(CLIENT_KEY.encode() not in raw for _, raw, _ in cloud.captures))
+
+    def test_request_metadata_participates_in_cumulative_disclosure(self):
+        with loopback(self.engine) as (gateway, cloud, ledger, _):
+            first = request_for(RESPONSES, "fixture", metadata={"birth": "生日：2003-02-03。",
+                                                               "job": "职业：软件工程师。"})
+            self.assertEqual(post(gateway.server_port, RESPONSES, first)[0], 200)
+            self.assertTrue(json.loads(ledger.entries()[0][2]))
+            address = "住址：东篱省望舒市长青区梧桐街道书香名邸20栋3单元1688室。"
+            second = request_for(RESPONSES, "fixture", client_metadata={"address": address})
+            self.assertEqual(post(gateway.server_port, RESPONSES, second)[0], 200)
+            field = json.loads(cloud.captures[-1][2])["client_metadata"]["address"]
+            self.assertIn("东篱省望舒市", field)
+            self.assertNotIn("长青区", field)
+            self.assertNotIn("1688室", field)
+
+    def test_invalid_controls_and_headers_never_reach_upstream(self):
+        response_controls = (
+            {"model": EMAIL}, {"prompt_cache_key": PHONE}, {"prompt_cache_key": NAME},
+            {"model": "x" * 129}, {"stream": 1}, {"store": "false"}, {"parallel_tool_calls": 0},
+            {"max_output_tokens": True}, {"max_output_tokens": 0}, {"user": {"id": EMAIL}},
+            {"metadata": {"contact": {"id": EMAIL}}}, {"client_metadata": {PHONE: 42}},
+            {"client_metadata": {"contact": [EMAIL]}}, {"reasoning": {"summary": "auto", "extra": EMAIL}},
+            {"include": ["reasoning.encrypted_content", EMAIL]}, {"reasoning_summary_delivery": {"body": EMAIL}},
+            {"tool_choice": {"type": "function", "name": PHONE}},
+            {"stream_options": {"include_obfuscation": EMAIL}}, {"text": {"format": {"type": "text", "extra": EMAIL}}},
+            {"tools": [{"type": "function", "name": "notify", "parameters": {"unknown": {"value": EMAIL}}}]},
+        )
+        message_controls = (
+            {"max_tokens": False}, {"thinking": {"type": "enabled", "budget_tokens": 1024, "meta": EMAIL}},
+            {"output_config": {"effort": EMAIL}}, {"output_config": {"format": {"type": "json_schema", "extra": EMAIL}}},
+            {"context_management": {"edits": [{"type": "clear_thinking_20251015", "keep": {"value": EMAIL}}]}},
+            {"cache_control": {"type": EMAIL}},
+            {"messages": [{"role": "user", "content": [{"type": "text", "text": "ok", "cache_control": {"x": EMAIL}}]}]},
+        )
+        with loopback(self.engine) as (gateway, cloud, ledger, _):
+            for path, controls in ((RESPONSES, response_controls), (MESSAGES, message_controls)):
+                for fields in controls:
+                    with self.subTest(path=path, fields=fields):
+                        sample = request_for(path, "fixture") | fields
+                        self.assertEqual(post(gateway.server_port, path, sample)[0], 400)
+            for header, value in (("anthropic-version", "2023-06-01," + EMAIL), ("anthropic-version", "2023-06-1"),
+                                  ("anthropic-beta", EMAIL), ("openai-beta", "feature, beta"), ("openai-beta", f"feature,{PHONE}"),
+                                  ("openai-beta", "x" * 513), ("openai-beta", "feature=on")):
+                with self.subTest(header=header, value=value):
+                    self.assertEqual(post(gateway.server_port, MESSAGES, request_for(MESSAGES, "fixture"),
+                                          extra_headers={header: value})[0], 400)
+            self.assertEqual((cloud.captures, ledger.entries()), ([], []))
+            valid = {"anthropic-version": "2023-06-01", "anthropic-beta": "one,two_2", "openai-beta": "one-2"}
+            self.assertEqual(post(gateway.server_port, MESSAGES, request_for(MESSAGES, "fixture"),
+                                  extra_headers=valid)[0], 200)
+            for name, value in valid.items():
+                self.assertIn(f"{name}: {value}".encode(), cloud.captures[0][1])
+
+    def test_proxy_requires_client_credentials(self):
+        with loopback(self.engine) as (gateway, cloud, ledger, _):
+            for path in (MESSAGES, RESPONSES):
+                for auth in ({}, {"x-api-key": ""}, {"Authorization": "Basic Zml4dHVyZQ=="},
+                             {"X-Veil-Client-Token": "invalid token"}, {"x-api-key": CLIENT_KEY,
+                                                                      "Authorization": "Bearer different"}):
+                    status, error = post(gateway.server_port, path, request_for(path), auth=auth)
+                    self.assertEqual(status, 401)
+                    self.assertNotIn(CLIENT_KEY.encode(), error)
+            self.assertEqual((cloud.captures, ledger.entries(), gateway.transport.sessions), ([], [], {}))
+
+    def test_client_credentials_isolate_default_and_named_sessions(self):
+        with loopback(self.engine) as (gateway, cloud, _, _):
+            port = gateway.server_port
+            other = {"Authorization": "Bearer fixture-client-b"}
+            as_owner = {"X-Veil-Client-Token": CLIENT_KEY}
+            for session in (None, "shared-case"):
+                cloud.forced_text = None
+                first = request_for(RESPONSES)
+                self.assertEqual(post(port, RESPONSES, first, session)[0], 200)
+                payload = json.loads(cloud.captures[-1][2])
+                alias = next(token for token in PLACEHOLDER.findall(payload["input"][0]["content"])
+                             if token.startswith("[[PERSON_"))
+                before = len(cloud.captures)
+                for body in (dict(first, input=payload["input"]),
+                             request_for(RESPONSES, "continue", previous_response_id="resp_fixture")):
+                    self.assertEqual(post(port, RESPONSES, body, session, auth=other)[0], 400)
+                self.assertEqual(len(cloud.captures), before)
+                status, _ = post(port, RESPONSES, first, session, auth=other)
+                self.assertEqual(status, 200)
+                latest = json.loads(cloud.captures[-1][2])
+                other_alias = next(token for token in PLACEHOLDER.findall(latest["input"][0]["content"])
+                                   if token.startswith("[[PERSON_"))
+                self.assertNotEqual(alias, other_alias)
+                cloud.forced_text = alias
+                status, body = post(port, RESPONSES, first, session, auth=other)
+                self.assertEqual(status, 502)
+                self.assertNotIn(NAME.encode(), body)
+                status, body = post(port, RESPONSES, first, session, auth=as_owner)
+                self.assertEqual((status, stream_text(RESPONSES, body)), (200, NAME))
+                case = session or "default"
+                recipient = gateway.upstream.recipient(RESPONSES)
+                owner_state = gateway.transport.sessions[(gateway.client_id(CLIENT_KEY), case, recipient)]
+                other_state = gateway.transport.sessions[(gateway.client_id("fixture-client-b"), case, recipient)]
+                self.assertIn(alias, owner_state.aliases)
+                self.assertNotIn(alias, other_state.aliases)
+                self.assertNotEqual(owner_state.vault_case, other_state.vault_case)
 
     def test_sse_byte_boundaries(self):
         for path, make in ((MESSAGES, anthropic_events), (RESPONSES, openai_events)):
@@ -565,7 +707,8 @@ class Gate2(unittest.TestCase):
             self.assertEqual(post(port, RESPONSES, request_for(RESPONSES, model="drop"), "timeout")[0], 502)
             self.assertEqual(ledger.entries()[-1][1], UNCERTAIN_COUNTED)
             audience = gateway.upstream.recipient(RESPONSES)
-            prepared = gateway.transport.prepare(RESPONSES, wire(request_for(RESPONSES)), "tamper", audience)
+            prepared = gateway.transport.prepare(RESPONSES, wire(request_for(RESPONSES)), "tamper", audience,
+                                                 client_id=gateway.client_id(CLIENT_KEY))
             before = len(cloud.captures)
             with self.assertRaises(Rejected):
                 gateway.upstream.send(ledger, prepared.decision, audience, RESPONSES,

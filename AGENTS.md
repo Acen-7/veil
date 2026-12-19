@@ -42,6 +42,6 @@ This file defines repository-level engineering, security, and Git workflow rules
   6. Handling suspected real sensitive data exposure in Git history (stop push immediately and report).
 
 ## 5. Multi-Agent Coordination & Resume Protocol
-- Persistent V2 research state lives in `research/v2/` (`STATUS.md`, `TASK_STATUS.json`, `BRANCH_REGISTRY.md`, `DECISIONS.md`).
+- The `research/v2` branch tracks persistent V2 research state in `research/v2/` (`STATUS.md`, `TASK_STATUS.json`, `BRANCH_REGISTRY.md`, `DECISIONS.md`). Keep these files off `main`.
 - Every new session taking over V2 work must read `research/v2/STATUS.md`, `research/v2/TASK_STATUS.json`, `git status`, and `git worktree list` first to restore context cleanly.
 - Task states use: `PENDING`, `RUNNING`, `BLOCKED`, `FAILED`, `PASSED`, `MERGED`, `ARCHIVED`.

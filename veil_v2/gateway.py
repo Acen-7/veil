@@ -6,7 +6,7 @@ import hmac
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
-import os
+import re
 import secrets
 import socket
 import sqlite3
@@ -16,11 +16,18 @@ from urllib.parse import urlsplit
 
 from .authority import COMMITTED_SENT, RELEASED, UNCERTAIN_COUNTED, Rejected, SinkRejected, TOKEN, require
 from .config import LOOPBACK
-from .engine import DetectionError, DetectorBusy
+from .engine import DIRECT_IDS, DetectionError, DetectorBusy, rules
 from .transport import MAX_BODY, MESSAGES, RESPONSES, Transport, endpoint, wire
 
 OFFICIAL = {"api.anthropic.com": MESSAGES, "api.openai.com": RESPONSES}
-PASS_HEADERS = {"anthropic-version", "anthropic-beta", "openai-beta"}
+BETA_HEADER = re.compile(r"[a-z0-9][a-z0-9_-]*(?:,[a-z0-9][a-z0-9_-]*)*")
+PASS_HEADERS = {
+    "anthropic-version": re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}"),
+    "anthropic-beta": BETA_HEADER,
+    "openai-beta": BETA_HEADER,
+}
+CREDENTIAL = re.compile(r"[!-~]+")
+BEARER = re.compile(r"Bearer ([!-~]+)", re.IGNORECASE | re.ASCII)
 CONTROL_FILE = "control.token"
 CLIENT_TIMEOUT = 15
 UPSTREAM_TIMEOUT = 20
@@ -65,11 +72,16 @@ class Upstream:
 
     def headers(self, request_headers, protocol):
         headers = {"Content-Type": "application/json", "Accept-Encoding": "identity", "Connection": "close"}
-        for name in PASS_HEADERS:
+        for name, pattern in PASS_HEADERS.items():
             values = request_headers.get_all(name, [])
-            require(len(values) <= 1 and all("\r" not in v and "\n" not in v for v in values), "invalid_api_header")
+            require(len(values) <= 1 and all(len(v) <= 512 and pattern.fullmatch(v) for v in values),
+                    "invalid_api_header")
             if values:
-                headers[name] = values[0]
+                value = values[0]
+                if pattern is BETA_HEADER:
+                    require(not any(span.label in DIRECT_IDS for slug in value.split(",") for span in rules(slug)),
+                            "invalid_api_header")
+                headers[name] = value
         if self.key:
             if protocol == MESSAGES:
                 headers["x-api-key"] = self.key
@@ -138,6 +150,7 @@ class Gateway(ThreadingHTTPServer):
         self.config = config
         self.audit = audit
         self.control_token = control_token
+        self._client_key = secrets.token_bytes(32)
         self.started = monotonic()
         self.pending_signal = False
         self.workers = BoundedSemaphore(workers)
@@ -175,9 +188,12 @@ class Gateway(ThreadingHTTPServer):
                 "engine": self.transport.engine.stats(), "prefix_cache": {"sessions": sessions, "entries": prefixes},
                 "audit": self.audit.summarize() if self.audit is not None else {}}
 
+    def client_id(self, credential):
+        return hmac.digest(self._client_key, credential.encode("ascii"), "sha256").hex()
+
     @contextmanager
-    def session_turn(self, session, recipient):
-        key = (session, recipient)
+    def session_turn(self, client_id, session, recipient):
+        key = (client_id, session, recipient)
         with self.session_lock:
             require(key not in self.active_turns, "session_busy")
             self.active_turns.add(key)
@@ -268,11 +284,16 @@ class Handler(BaseHTTPRequestHandler):
         self.audit_fields.update(protocol=protocol, recipient={
             "api.anthropic.com": "anthropic", "api.openai.com": "openai",
         }.get(self.server.upstream.host, "loopback"))
+        try:
+            client_id = self.server.client_id(self.client_credential())
+        except Rejected:
+            self.reject(401, "client_auth_required")
+            return
         if not self.server.workers.acquire(blocking=False):
             self.reject(429, "gateway_busy")
             return
         try:
-            self.adjudicate(protocol, recipient)
+            self.adjudicate(protocol, recipient, client_id)
         except DetectorBusy:
             self.reject(429, "detector_busy")
         except DetectionError:
@@ -300,10 +321,26 @@ class Handler(BaseHTTPRequestHandler):
             return
         self.json_reply(200, {"ok": True, "policy_epoch": epoch})
 
-    def adjudicate(self, protocol, recipient):
+    def client_credential(self):
+        credentials = []
+        for name, pattern in (("x-api-key", CREDENTIAL), ("X-Veil-Client-Token", CREDENTIAL),
+                              ("Authorization", BEARER)):
+            values = self.headers.get_all(name, [])
+            require(len(values) <= 1, "client_auth_required")
+            if values:
+                match = pattern.fullmatch(values[0])
+                require(match is not None, "client_auth_required")
+                credentials.append(match[1] if name == "Authorization" else match[0])
+        # Conflicting identities cannot select a restoration session.
+        require(credentials and all(hmac.compare_digest(credentials[0], item) for item in credentials[1:]),
+                "client_auth_required")
+        return credentials[0]
+
+    def adjudicate(self, protocol, recipient, client_id):
         h = self.headers
+        headers = self.server.upstream.headers(h, protocol)
         lengths = h.get_all("Content-Length", [])
-        sessions = h.get_all("X-Veil-Session", [])
+        sessions = h.get_all("X-Veil-Case", []) + h.get_all("X-Veil-Session", [])
         require(len(lengths) == 1 and lengths[0].isascii() and lengths[0].isdecimal() and len(lengths[0]) <= 8
                 and not h.get_all("Transfer-Encoding") and h.get("Content-Encoding", "identity") == "identity"
                 and h.get_content_type() == "application/json" and len(sessions) <= 1, "invalid_request_framing")
@@ -314,9 +351,9 @@ class Handler(BaseHTTPRequestHandler):
         session = sessions[0] if sessions else "default"
         transport = self.server.transport
         upstream = self.server.upstream
-        headers = upstream.headers(h, protocol)
-        with self.server.session_turn(session, recipient):
-            prepared = transport.prepare(protocol, raw, session, recipient, request_id=self.request_id)
+        with self.server.session_turn(client_id, session, recipient):
+            prepared = transport.prepare(protocol, raw, session, recipient,
+                                         client_id=client_id, request_id=self.request_id)
             aliases = (TOKEN.fullmatch(token)[1].rsplit("_", 1)[0] for token in prepared.plan.aliases)
             self.audit_fields.update(policy_epoch=prepared.decision.policy_epoch,
                                      payload_sha256=prepared.decision.payload_sha256,

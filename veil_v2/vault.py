@@ -11,14 +11,13 @@ import math
 import os
 import secrets
 import sqlite3
-import stat
 import sys
 from threading import RLock
 from time import time
 
 from .authority import LATTICE, Rejected, require
 from .engine import DIRECT_IDS
-from .private_files import check_private_file, private_directory, private_fd, sync_directory
+from .private_files import open_at, pin_directory, stat_at, verify_dir_fd
 
 KEY_FILE = "vault.key"
 DB_FILE = "vault.sqlite3"
@@ -61,97 +60,115 @@ class EncryptedVault:
         self.ttl_seconds = ttl_seconds
         self.clock = clock
         self.memory = None
-        self.directory = private_directory(vault_dir) if vault_dir is not None else None
-        self.path = self.directory / DB_FILE if self.directory is not None else None
-        if self.directory is not None:
-            info = self.directory.lstat()
-            self.dir_identity = (info.st_dev, info.st_ino)
-        if self.directory is None:
-            self.key = key if key is not None else secrets.token_bytes(32)
-            self.memory = sqlite3.connect(":memory:", isolation_level=None, check_same_thread=False)
-            try:
-                self._initialize()
-            except BaseException:
-                self.memory.close()
-                raise
-        else:
-            with os.fdopen(private_fd(self.directory / ".vault.lock", os.O_RDWR | os.O_CREAT), "rb+") as owner:
-                fcntl.flock(owner, fcntl.LOCK_EX)
-                check_private_file(self.path, create=True)
-                self.key = self._load_key(self.directory / KEY_FILE)
-                self._initialize()
-
-    def _load_key(self, path):
+        self.dir_fd = None
+        self.path = None
         try:
-            fd = private_fd(path, os.O_RDONLY)
+            if vault_dir is None:
+                self.key = key if key is not None else secrets.token_bytes(32)
+                self.memory = sqlite3.connect(":memory:", isolation_level=None, check_same_thread=False)
+            else:
+                self.directory, self.dir_fd, self.dir_identity = pin_directory(vault_dir)
+                self.path = self.directory / DB_FILE
+            with self._connection(initialize=True) as db:
+                self._initialize(db)
+        except BaseException:
+            self.close()
+            raise
+
+    def _load_key(self):
+        try:
+            fd = open_at(self.dir_fd, KEY_FILE, os.O_RDONLY)
         except FileNotFoundError:
             # A missing key for an existing DB requires operator recovery.
-            if self.path.stat().st_size:
+            if stat_at(self.dir_fd, DB_FILE).st_size:
                 raise VaultIntegrityError("vault_key_missing") from None
-            with os.fdopen(private_fd(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL), "wb") as handle:
+            fd = open_at(self.dir_fd, KEY_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+            with os.fdopen(fd, "wb") as handle:
                 handle.write(secrets.token_bytes(32))
                 handle.flush()
                 os.fsync(handle.fileno())
-            sync_directory(self.directory)
-            fd = private_fd(path, os.O_RDONLY)
+            os.fsync(self.dir_fd)
+            fd = open_at(self.dir_fd, KEY_FILE, os.O_RDONLY)
         with os.fdopen(fd, "rb") as handle:
             key = handle.read(33)
         if len(key) != 32:
             raise VaultIntegrityError("invalid_vault_key")
         return key
 
-    def _initialize(self):
+    def _initialize(self, db):
         self.index_key = derive(self.key, bytes(32), b"blind-index")
         verifier = derive(self.key, bytes(32), b"database-check")
-        with self._connection() as db:
-            if self.path is not None and db.execute("PRAGMA journal_mode=WAL").fetchone()[0] != "wal":
-                raise OSError("vault WAL unavailable")
-            db.executescript("""
-                CREATE TABLE IF NOT EXISTS vault_metadata (
-                    singleton INTEGER PRIMARY KEY CHECK (singleton=1), verifier BLOB NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS vault_policy (
-                    singleton INTEGER PRIMARY KEY CHECK (singleton=1), epoch INTEGER NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS mappings (
-                    token TEXT PRIMARY KEY, case_hash BLOB NOT NULL,
-                    lookup BLOB NOT NULL UNIQUE, expires REAL NOT NULL, ciphertext TEXT NOT NULL
-                );
-                CREATE INDEX IF NOT EXISTS mappings_cases ON mappings(case_hash);
-                CREATE INDEX IF NOT EXISTS mappings_expiration ON mappings(expires);
-                CREATE TABLE IF NOT EXISTS counters (label TEXT PRIMARY KEY, next INTEGER NOT NULL);
-            """)
-            db.execute("INSERT OR IGNORE INTO vault_metadata VALUES (1, ?)", (verifier,))
-            saved = db.execute("SELECT verifier FROM vault_metadata WHERE singleton=1").fetchone()[0]
-            if not isinstance(saved, bytes) or not hmac.compare_digest(saved, verifier):
-                raise VaultIntegrityError("invalid_vault_key")
+        if self.path is not None and db.execute("PRAGMA journal_mode=WAL").fetchone()[0] != "wal":
+            raise OSError("vault WAL unavailable")
+        db.executescript("""
+            CREATE TABLE IF NOT EXISTS vault_metadata (
+                singleton INTEGER PRIMARY KEY CHECK (singleton=1), verifier BLOB NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS vault_policy (
+                singleton INTEGER PRIMARY KEY CHECK (singleton=1), epoch INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS mappings (
+                token TEXT PRIMARY KEY, case_hash BLOB NOT NULL,
+                lookup BLOB NOT NULL UNIQUE, expires REAL NOT NULL, ciphertext TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS mappings_cases ON mappings(case_hash);
+            CREATE INDEX IF NOT EXISTS mappings_expiration ON mappings(expires);
+            CREATE TABLE IF NOT EXISTS counters (label TEXT PRIMARY KEY, next INTEGER NOT NULL);
+        """)
+        db.execute("INSERT OR IGNORE INTO vault_metadata VALUES (1, ?)", (verifier,))
+        saved = db.execute("SELECT verifier FROM vault_metadata WHERE singleton=1").fetchone()[0]
+        if not isinstance(saved, bytes) or not hmac.compare_digest(saved, verifier):
+            raise VaultIntegrityError("invalid_vault_key")
+
+    def _check_storage(self, *, missing_db_ok=False):
+        verify_dir_fd(self.dir_fd, self.directory, self.dir_identity)
+        stat_at(self.dir_fd, DB_FILE, missing_ok=missing_db_ok)
+        for suffix in ("-wal", "-shm", "-journal"):
+            stat_at(self.dir_fd, DB_FILE + suffix, missing_ok=True)
 
     @contextmanager
-    def _connection(self, *, write=False):
-        with self.lock:
-            db = self.memory
-            if self.path is not None:
-                info = self.directory.lstat()
-                if not stat.S_ISDIR(info.st_mode) or (info.st_dev, info.st_ino) != self.dir_identity:
-                    raise OSError("vault directory changed")
-                for path in (self.path, *(self.path.with_name(self.path.name + suffix)
-                                          for suffix in ("-wal", "-shm", "-journal"))):
-                    check_private_file(path)
-                db = sqlite3.connect(self.path, timeout=10, isolation_level=None)
+    def _database(self, *, initialize):
+        if self.path is None:
+            if self.memory is None:
+                raise ValueError("vault is closed")
+            yield self.memory
+            return
+        if self.dir_fd is None:
+            raise ValueError("vault is closed")
+        verify_dir_fd(self.dir_fd, self.directory, self.dir_identity)
+        fd = open_at(self.dir_fd, ".vault.lock", os.O_RDWR | os.O_CREAT)
+        with os.fdopen(fd, "rb+") as owner:
+            fcntl.flock(owner, fcntl.LOCK_EX)
+            self._check_storage(missing_db_ok=initialize)
+            if initialize:
+                os.close(open_at(self.dir_fd, DB_FILE, os.O_RDWR | os.O_CREAT))
+                self.key = self._load_key()
+                self._check_storage()
+            # sqlite3 opens by name. Verify the canonical directory and its
+            # DB entries under the exclusive lock, then require an existing DB.
+            db = sqlite3.connect(self.path.as_uri() + "?mode=rw", uri=True, timeout=10, isolation_level=None)
             try:
-                db.execute("PRAGMA synchronous=FULL")
-                if write:
-                    db.execute("BEGIN IMMEDIATE")
+                self._check_storage()
                 yield db
+            finally:
+                db.close()
+
+    @contextmanager
+    def _connection(self, *, write=False, initialize=False):
+        with self.lock, self._database(initialize=initialize) as db:
+            db.execute("PRAGMA synchronous=FULL")
+            if write:
+                db.execute("BEGIN IMMEDIATE")
+            try:
+                yield db
+                if self.path is not None:
+                    self._check_storage()
                 if write:
                     db.commit()
             except BaseException:
                 if write:
                     db.rollback()
                 raise
-            finally:
-                if self.path is not None:
-                    db.close()
 
     def _scope(self, scope):
         return (scope.case_id, scope.recipient_id, scope.entity_context)
@@ -256,3 +273,7 @@ class EncryptedVault:
         with self.lock:
             if self.memory is not None:
                 self.memory.close()
+                self.memory = None
+            if self.dir_fd is not None:
+                os.close(self.dir_fd)
+                self.dir_fd = None

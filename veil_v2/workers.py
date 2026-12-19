@@ -63,6 +63,7 @@ def worker_profile(source, staging, state, *, regex_only):
     fixed = filters("literal", (source, LEGACY, sys.executable, "/", "/dev/null", "/dev/urandom"))
     runtime = filters("subpath", (stdlib, sys.base_prefix, "/System/Library", "/usr/lib", "/usr/share/locale"))
     writable = filters("subpath", (staging, state))
+    source_write_denial = filters("literal", (source,))
     vault = filters("subpath", (state.parent,))
     local_model = "" if regex_only else '(allow network-outbound (remote ip "127.0.0.1:11434"))'
     return f"""
@@ -76,13 +77,14 @@ def worker_profile(source, staging, state, *, regex_only):
 (allow file-read-data {writable})
 (deny file-write*)
 (allow file-write* {writable})
+(deny file-write* {source_write_denial})
 (deny process-fork)
 (deny process-info*)
 (deny mach-lookup)
 """
 
 
-def _inside_seatbelt():
+def inside_seatbelt():
     check = ctypes.CDLL(None).sandbox_check
     check.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int)
     check.restype = ctypes.c_int
@@ -178,7 +180,7 @@ class WorkerAdapter:
         return operation(source, output_dir, case=case, regex_only=regex_only)
 
     def _execute(self, arguments, source, stage, regex_only):
-        if sys.platform != "darwin" or not os.access(SEATBELT, os.X_OK) or _inside_seatbelt():
+        if sys.platform != "darwin" or not os.access(SEATBELT, os.X_OK) or inside_seatbelt():
             raise WorkerSecurityError("worker isolation unavailable")
         env = {"NO_PROXY": "127.0.0.1,localhost", "VEIL_HOME": str(self.state),
                "TMPDIR": str(stage), "LANG": "en_US.UTF-8", "HOME": str(Path.home())}
@@ -198,17 +200,21 @@ class WorkerAdapter:
             raise ValueError("worker case required")
         if type(regex_only) is not bool:
             raise ValueError("invalid worker detector flag")
-        output_dir = Path(output_dir).resolve()
-        if output_dir.is_relative_to(self.vault_dir.resolve()):
-            raise WorkerSecurityError("invalid worker output directory")
-        output_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         started = monotonic()
         request = secrets.token_hex(16)
         reason = "worker_failed"
         counts = Counter()
         try:
-            before = _fingerprint(original)
             source = original.resolve(strict=True)
+            output_dir = Path(output_dir).resolve()
+            state = self.state.resolve(strict=True)
+            if (source.is_relative_to(state) or source.is_relative_to(output_dir)
+                    or output_dir.is_relative_to(source)):
+                raise WorkerSecurityError("worker source overlaps a writable directory")
+            if output_dir.is_relative_to(self.vault_dir.resolve(strict=True)):
+                raise WorkerSecurityError("invalid worker output directory")
+            before = _fingerprint(original)
+            output_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(prefix=".veil-worker-", dir=output_dir) as directory:
                 stage = Path(directory)
                 output_suffix = ".json" if operation == "table" else ".md" if suffix == ".ofd" else suffix

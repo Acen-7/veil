@@ -59,10 +59,11 @@ if [[ -z "$repo" ]]; then
     repo="$(cd -- "$target" && pwd -P)"
 fi
 
-chmod +x "$repo/local_redact.py" "$repo/safe_redact_mcp.py"
-if [[ -f "$repo/scripts/veil-v2" ]]; then
+if "$with_v2"; then
+    /bin/sh "$repo/scripts/veil-v2" --check-python
     chmod +x "$repo/scripts/veil-v2"
 fi
+chmod +x "$repo/local_redact.py" "$repo/safe_redact_mcp.py"
 bin="$HOME/.local/bin"
 mkdir -p -- "$bin"
 

@@ -114,20 +114,22 @@ To build just the app, run `bash menubar/build.sh`. Set `INSTALL_DIR` to change 
 
 ## Optional V2 Gateway (L2 Communication Customs)
 
-Veil also ships an optional modular loopback gateway package (`veil_v2`) for standard **Anthropic Messages** (`/v1/messages`) and **OpenAI Responses** (`/v1/responses`) API endpoints, without altering V1 CLI, MCP, or menu bar behavior:
+The optional `veil-v2` loopback gateway supports standard **Anthropic Messages** (`/v1/messages`) and **OpenAI Responses** (`/v1/responses`) requests. V2 requires **Python 3.11 or later**. V1 requires **Python 3.8 or later**.
 
-- **Transport**: Protocol-aware allowlist proxy with dual-view stable prefixes, protocol control-field preservation, origin-verified Thinking signatures and `previous_response_id`, and streaming SSE restoration separated from executable tool-call arguments. Unknown endpoints fail closed with `403` and zero upstream bytes.
-- **Engine**: Deterministic V1 rules + API secret and Chinese organization (`ORG`) rules + optional **AstrLink Guard INT8** (`CPUExecutionProvider` via `onnxruntime`, `tokenizers`, `numpy`) fast path + segment-hashed incremental cache + targeted Chinese compound-surname fallback to local Ollama `has-4.0-0.6b`.
+By default, `veil-v2 serve` requires **AstrLink Guard INT8 weights** and the `onnxruntime`, `tokenizers<1`, and `numpy` packages. Startup fails closed if any are missing. Use `--no-ner` to skip INT8 NER and run rules plus targeted compound-surname detection with local Ollama `has-4.0-0.6b`. This mode has lower recall for unlabeled names without compound surnames.
+
+- **Transport**: Typed protocol controls, redaction of supported free-text fields, client-bound dual-view prefixes, origin-verified Thinking signatures and `previous_response_id`, and SSE display restoration isolated from executable tool arguments. Unknown endpoints return `403` with zero upstream bytes.
+- **Client sessions** use the credential supplied by the harness in `x-api-key`, `Authorization: Bearer …`, or `X-Veil-Client-Token`. Use a distinct credential per client and optionally set `X-Veil-Case` to name a session. The gateway uses its configured upstream API key for upstream requests.
 - **Authority**: Authenticated SQLite WAL vault (`0700`/`0600`, stdlib HKDF-SHA256 + Encrypt-then-MAC HMAC-SHA256, TTL purge), explainable Minimal Necessary Disclosure (MND) attribute lattice + weighted minimum hitting set, Capability & Destination Registry Sink Gate (blocking plaintext restoration into `bash`/`curl`/remote/unknown tools), SQLite WAL pre-send atomic risk reservation, and zero-plaintext rotating JSONL audit logs.
 - **Isolated Workers**: Subprocess adapter running V1 `.md`/`.txt`/`.csv`/`.xlsx`/`.docx`/`.ofd` redaction inside non-nested macOS Seatbelt with source SHA-256 immutability checks and an independent post-worker direct-ID verification gate.
 
 ```sh
-# Install optional `veil-v2` launcher (V1 remains stdlib-only)
+# Use a Python 3.11+ interpreter to create the environment used by veil-v2
+python3 -m venv .venv && .venv/bin/pip install onnxruntime 'tokenizers<1' numpy
 bash scripts/install.sh --with-v2
 
-# Optional: install INT8 NER runtime in an isolated repo virtualenv and place AstrLink Guard INT8 weights
-# in ~/.local/share/veil/models/astrlink-guard/int8 (or point VEIL_V2_MODEL_DIR to them)
-python3 -m venv .venv && .venv/bin/pip install onnxruntime tokenizers numpy
+# Place AstrLink Guard INT8 weights in ~/.local/share/veil/models/astrlink-guard/int8
+# or set VEIL_V2_MODEL_DIR to the weights directory.
 
 # Run local gateway, inspect sanitized status, revoke sessions, purge expired vault entries, or inspect audit
 veil-v2 serve --listen 127.0.0.1:8787 --upstream https://api.anthropic.com --vault-dir ~/.local/state/veil-v2
@@ -140,7 +142,11 @@ veil-v2 audit --vault-dir ~/.local/state/veil-v2
 **Capability boundaries**:
 - **L1 Data Airlock** (`veil-redact`, `veil-mcp`, `Veil.app`): covers explicitly processed files, tables, and clipboard payloads.
 - **L2 Communication Customs** (`veil-v2`): covers supported standard API requests routed through the loopback gateway; personal OAuth/subscription channels are intentionally not proxied or MITM'd.
-- **Optional L2+ Direct Socket Fence** (`veil_v2.fence`): opt-in macOS Seatbelt helper blocking direct TCP/UDP/DNS egress from child processes while permitting the loopback gateway port. It is **not** full OS-level L3 isolation (clipboard IPC and local/synced-folder writes remain open, and macOS `sandbox-exec` cannot nest inside harnesses that apply their own inner Seatbelt sandbox).
+- **Optional L2+ Direct Socket Fence** runs a harness under macOS Seatbelt and restricts network egress to the loopback gateway port. Use it with a non-nested harness. Clipboard IPC and writes to local or synced folders remain available.
+
+```sh
+veil-v2 fence --port 8787 -- <harness-command>
+```
 
 ## Security boundaries
 

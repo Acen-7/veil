@@ -31,6 +31,7 @@ CONTROL = {
 }
 # State supplied outside approved typed fields has no origin proof in this POC.
 OPAQUE_CONTROLS = {"conversation", "prompt", "container"}
+CLIENT_ID = re.compile(r"[0-9a-f]{64}")
 SESSION_ID = re.compile(r"[A-Za-z0-9_.-]{1,100}")
 RESPONSE_ID = re.compile(r"resp_[A-Za-z0-9_-]{1,160}")
 FILE_ID = re.compile(r"file[-_][A-Za-z0-9_-]{1,160}")
@@ -77,6 +78,120 @@ def shape(value, keys, needed=()):
     require(isinstance(value, dict) and value.keys() <= keys and set(needed) <= value.keys(), "invalid_protocol_shape")
 
 
+IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
+SLUG = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
+SCHEMA_REF = re.compile(r"#/(?:\$defs|definitions)/([A-Za-z0-9][A-Za-z0-9_.:-]{0,127})")
+SCHEMA_TYPES = ("object", "array", "string", "integer", "number", "boolean", "null")
+INCLUDE_FIELDS = (
+    "code_interpreter_call.outputs", "file_search_call.results", "message.input_image.image_url",
+    "message.output_text.logprobs", "reasoning.encrypted_content", "web_search_call.action.sources",
+    "computer_call_output.output.image_url",
+)
+
+
+def identifier(value, pattern=IDENTIFIER):
+    require(type(value) is str and pattern.fullmatch(value) and not rules(value), "unsafe_protocol_identifier")
+    return value
+
+
+def enum(*choices):
+    def validate(value):
+        require(type(value) is str and value in choices, "invalid_protocol_enum")
+        return value
+    return validate
+
+
+def object_fields(value, validators, required=()):
+    shape(value, validators.keys(), required)
+    return {name: validators[name](item) for name, item in value.items()}
+
+
+def items(value, validate):
+    require(type(value) is list, "invalid_protocol_list")
+    return [validate(item) for item in value]
+
+
+def boolean(value):
+    require(type(value) is bool, "invalid_protocol_boolean")
+    return value
+
+
+def integer(value, *, minimum=0):
+    require(type(value) is int and minimum <= value <= 2**31 - 1, "invalid_protocol_integer")
+    return value
+
+
+def positive(value):
+    return integer(value, minimum=1)
+
+
+def number(value, *, maximum=2):
+    require(type(value) in (int, float) and 0 <= value <= maximum, "invalid_protocol_number")
+    return value
+
+
+def cache_control(value):
+    return object_fields(value, {"type": enum("ephemeral"), "ttl": enum("5m", "1h")}, {"type"})
+
+
+def tool_choice(value, protocol):
+    if type(value) is str:
+        return enum("auto", "none", "required", "any")(value)
+    types = ("function",) if protocol == RESPONSES else ("tool", "auto", "none", "any")
+    fields = {"type": enum(*types), "name": identifier}
+    if protocol == MESSAGES:
+        fields["disable_parallel_tool_use"] = boolean
+    value = object_fields(value, fields, {"type"})
+    require(("name" in value) == (value["type"] in ("tool", "function")), "invalid_tool_choice")
+    return value
+
+
+def thinking(value):
+    config = object_fields(value, {
+        "type": enum("enabled", "disabled", "adaptive"),
+        "budget_tokens": positive,
+        "display": enum("summarized", "omitted"),
+    }, {"type"})
+    require(("budget_tokens" in config) == (config["type"] == "enabled"), "invalid_thinking_budget")
+    return config
+
+
+def context_edit(value):
+    return object_fields(value, {"type": enum("clear_thinking_20251015"), "keep": enum("all")}, {"type", "keep"})
+
+
+CONTROL_VALIDATORS = {
+    "model": identifier,
+    "prompt_cache_key": identifier,
+    "safety_identifier": identifier,
+    "stream": boolean,
+    "store": boolean,
+    "parallel_tool_calls": boolean,
+    "max_tokens": positive,
+    "max_output_tokens": positive,
+    "max_tool_calls": positive,
+    "top_k": integer,
+    "top_logprobs": integer,
+    "temperature": number,
+    "top_p": lambda value: number(value, maximum=1),
+    "service_tier": enum("auto", "default", "flex", "priority", "scale", "standard_only"),
+    "prompt_cache_retention": enum("in-memory", "24h"),
+    "truncation": enum("auto", "disabled"),
+    "include": lambda value: items(value, enum(*INCLUDE_FIELDS)),
+    "reasoning_summary_delivery": enum("sequential_cutoff"),
+    "reasoning": lambda value: object_fields(value, {
+        "effort": enum("none", "minimal", "low", "medium", "high", "xhigh"),
+        "summary": enum("auto", "concise", "detailed"),
+        "generate_summary": enum("auto", "concise", "detailed"),
+    }),
+    "thinking": thinking,
+    "context_management": lambda value: object_fields(value, {
+        "edits": lambda edits: items(edits, context_edit),
+    }, {"edits"}),
+    "stream_options": lambda value: object_fields(value, {"include_obfuscation": boolean}),
+    "cache_control": cache_control,
+}
+
 def endpoint(path, mode="auto"):
     require(mode in {"auto", "anthropic", "openai"}, "unknown_protocol")
     if path in (MESSAGES, MESSAGES + "?beta=true") and mode != "openai":
@@ -94,6 +209,7 @@ class History:
 
 @dataclass
 class Session:
+    client_id: str
     case: str
     recipient: str
     epoch: int
@@ -102,6 +218,10 @@ class Session:
     origins: set = field(default_factory=set)
     display_replays: dict = field(default_factory=dict)
     sensitive: set = field(default_factory=set)
+
+    @property
+    def vault_case(self):
+        return f"{self.client_id}:{self.case}"
 
     def lookup(self, vault, token):
         scope = self.aliases.get(token)
@@ -146,7 +266,7 @@ class RequestPlan:
                 parts.append("\n\n")
             # Per-record aliases avoid merging homonyms. For conservative MND,
             # unstructured text is evaluated at case scope across all turns.
-            scope = Scope(self.session.case, self.session.recipient, f"{self.session.epoch}:{location}:{paragraph_index}")
+            scope = Scope(self.session.vault_case, self.session.recipient, f"{self.session.epoch}:{location}:{paragraph_index}")
             for index, segment in enumerate(re.split(r"(\[\[[^\[\]]*\]\])", paragraph)):
                 if index % 2:
                     self.session.lookup(self.transport.vault, segment)
@@ -196,6 +316,140 @@ class RequestPlan:
         require(value is None or isinstance(value, bool), "invalid_data_value")
         return value
 
+    def metadata(self, value, location):
+        require(type(value) is dict, "invalid_metadata")
+        result = {}
+        for i, (name, item) in enumerate(value.items()):
+            identifier(name, SLUG)
+            require(type(item) in (str, int, float, bool), "invalid_metadata_value")
+            result[name] = self.data(item, f"{location}.{i}")
+        return result
+
+    def schema_literal(self, value):
+        require(value is None or type(value) in (str, int, float, bool), "invalid_schema_literal")
+        if type(value) in (str, int, float):
+            text = str(value)
+            require(len(text) <= 256 and "[[" not in text and "]]" not in text
+                    and not self.transport.engine.detect(text, policy_version=self.session.epoch),
+                    "unsafe_schema_literal")
+        return value
+
+    def schema(self, value, location, *, depth=0):
+        require(depth <= 32, "schema_depth_limit")
+
+        def subschema(item, suffix):
+            return self.schema(item, f"{location}.{suffix}", depth=depth + 1)
+
+        def properties(mapping, suffix):
+            require(type(mapping) is dict, "invalid_schema_properties")
+            return {identifier(k): subschema(v, f"{suffix}.{i}") for i, (k, v) in enumerate(mapping.items())}
+
+        def alternatives(values, suffix):
+            require(type(values) is list, "invalid_schema_alternatives")
+            return [subschema(v, f"{suffix}.{i}") for i, v in enumerate(values)]
+
+        def reference(value):
+            match = SCHEMA_REF.fullmatch(value) if type(value) is str else None
+            require(match, "invalid_schema_reference")
+            identifier(match[1])
+            return value
+
+        def bound(value):
+            require(type(value) in (int, float) and not rules(str(value)), "invalid_schema_bound")
+            return value
+
+        schema_type = enum(*SCHEMA_TYPES)
+        return object_fields(value, {
+            "$schema": enum("http://json-schema.org/draft-07/schema#", "http://json-schema.org/draft-04/schema#",
+                            "https://json-schema.org/draft/2020-12/schema", "https://json-schema.org/draft/2019-09/schema"),
+            "type": lambda v: items(v, schema_type) if type(v) is list else schema_type(v),
+            "description": lambda v: self.text(v, f"{location}.description"),
+            "title": lambda v: self.text(v, f"{location}.title"),
+            "properties": lambda v: properties(v, "properties"),
+            "$defs": lambda v: properties(v, "defs"),
+            "definitions": lambda v: properties(v, "definitions"),
+            "$ref": reference,
+            "required": lambda v: items(v, identifier),
+            "enum": lambda v: items(v, self.schema_literal),
+            "const": self.schema_literal,
+            "default": self.schema_literal,
+            "items": lambda v: subschema(v, "items"),
+            "additionalProperties": lambda v: boolean(v) if type(v) is bool else subschema(v, "additional"),
+            "anyOf": lambda v: alternatives(v, "anyOf"),
+            "oneOf": lambda v: alternatives(v, "oneOf"),
+            "allOf": lambda v: alternatives(v, "allOf"),
+            "minLength": integer, "maxLength": integer, "minItems": integer, "maxItems": integer,
+            "minimum": bound, "maximum": bound, "exclusiveMinimum": bound, "exclusiveMaximum": bound,
+            "format": enum("date", "date-time", "duration", "email", "hostname", "ipv4", "ipv6",
+                           "time", "uri", "uuid"),
+        })
+
+    def tool(self, tool, location, *, allow_namespace=False):
+        require(type(tool) is dict, "invalid_tool")
+        fields = {"name": identifier, "description": lambda v: self.text(v, f"{location}.description")}
+        if self.protocol == MESSAGES:
+            fields.update(type=enum("custom"), input_schema=lambda v: self.schema(v, f"{location}.schema"),
+                          cache_control=cache_control, strict=boolean)
+            return object_fields(tool, fields, {"name", "input_schema"})
+        if tool.get("type") == "web_search" and allow_namespace:
+            return object_fields(tool, {"type": enum("web_search"), "external_web_access": boolean,
+                                       "search_context_size": enum("low", "medium", "high")}, {"type"})
+        if tool.get("type") == "namespace" and allow_namespace:
+            def members(values):
+                require(type(values) is list, "invalid_tools")
+                return [self.tool(member, f"{location}.tools.{i}") for i, member in enumerate(values)]
+
+            fields.update(type=enum("namespace"), tools=members)
+            return object_fields(tool, fields, {"type", "name", "tools"})
+        fields.update(type=enum("function"), parameters=lambda v: self.schema(v, f"{location}.schema"),
+                      strict=boolean)
+        return object_fields(tool, fields, {"type", "name", "parameters"})
+
+    def tools(self, value):
+        require(type(value) is list, "invalid_tools")
+        return [self.tool(tool, f"tools.{i}", allow_namespace=True) for i, tool in enumerate(value)]
+
+    def output_format(self, value, *, responses):
+        fields = {"type": enum("json_schema"), "schema": lambda v: self.schema(v, "output.schema")}
+        if responses:
+            fields.update(type=enum("text", "json_object", "json_schema"), name=identifier, strict=boolean,
+                          description=lambda v: self.text(v, "output.description"))
+        fmt = object_fields(value, fields, {"type"})
+        if fmt["type"] == "json_schema":
+            require("schema" in fmt and (not responses or "name" in fmt), "missing_output_schema")
+        else:
+            require(fmt.keys() == {"type"}, "unexpected_output_schema")
+        return fmt
+
+    def control(self, name, value):
+        if name in CONTROL_VALIDATORS:
+            return CONTROL_VALIDATORS[name](value)
+        if name in ("metadata", "client_metadata"):
+            return self.metadata(value, name)
+        if name == "user":
+            return self.text(value, name)
+        if name == "tools":
+            return self.tools(value)
+        if name == "tool_choice":
+            return tool_choice(value, self.protocol)
+        if name == "text":
+            return object_fields(value, {
+                "verbosity": enum("low", "medium", "high"),
+                "format": lambda v: self.output_format(v, responses=True),
+            })
+        if name == "output_config":
+            return object_fields(value, {
+                "effort": enum("low", "medium", "high", "max"),
+                "format": lambda v: self.output_format(v, responses=False),
+            })
+        if name == "stop_sequences":
+            require(type(value) is list, "invalid_stop_sequences")
+            return [self.text(item, f"stop_sequences.{i}") for i, item in enumerate(value)]
+        if name == "background":
+            require(boolean(value) is False, "background_unsupported")
+            return value
+        require(False, "unhandled_protocol_control")
+
     def content(self, value, location, *, assistant=False):
         if isinstance(value, list):
             return [self.block(block, f"{location}.{i}", assistant=assistant) for i, block in enumerate(value)]
@@ -205,6 +459,8 @@ class RequestPlan:
         require(isinstance(value, dict), "invalid_content_block")
         kind = value.get("type")
         if self.protocol == MESSAGES:
+            if "cache_control" in value:
+                cache_control(value["cache_control"])
             if kind == "text":
                 shape(value, {"type", "text", "cache_control"}, {"text"})
                 return dict(value, text=self.text(value["text"], location, assistant=assistant))
@@ -215,17 +471,23 @@ class RequestPlan:
             if kind == "tool_use":
                 shape(value, {"type", "id", "name", "input", "cache_control"}, {"id", "name", "input"})
                 require(assistant and isinstance(value["input"], dict), "invalid_tool_use")
+                identifier(value["id"])
+                identifier(value["name"])
                 return dict(value, input=self.data(value["input"], location))
             if kind == "tool_result":
                 shape(value, {"type", "tool_use_id", "content", "is_error", "cache_control"}, {"tool_use_id"})
                 require(not assistant, "tool_result_role")
+                identifier(value["tool_use_id"])
+                if "is_error" in value:
+                    boolean(value["is_error"])
                 return (dict(value, content=self.content(value["content"], location))
                         if "content" in value else value)
         else:
             if kind in ("input_text", "output_text"):
                 shape(value, {"type", "text", "annotations", "logprobs"}, {"text"})
                 require(kind == "input_text" or assistant, "output_text_role")
-                require(not value.get("annotations") and not value.get("logprobs"), "unverified_annotation")
+                for name in ("annotations", "logprobs"):
+                    require(value.get(name) in (None, []), "unverified_annotation")
                 return dict(value, text=self.text(value["text"], location, assistant=assistant))
             if kind == "input_file":
                 shape(value, {"type", "file_id"}, {"file_id"})
@@ -234,16 +496,29 @@ class RequestPlan:
             if kind == "function_call":
                 shape(value, {"type", "id", "call_id", "name", "namespace", "arguments", "status"},
                       {"call_id", "name", "arguments"})
+                self.response_fields(value, "id", "call_id", "name", "namespace", "status")
+                require(type(value["arguments"]) is str, "invalid_tool_arguments")
                 arguments = decode(value["arguments"])
-                require(isinstance(value["arguments"], str) and isinstance(arguments, dict), "invalid_tool_arguments")
+                require(isinstance(arguments, dict), "invalid_tool_arguments")
                 return dict(value, arguments=JsonPlan(self.data(arguments, location)))
             if kind == "function_call_output":
                 shape(value, {"type", "id", "call_id", "output", "status"}, {"call_id", "output"})
+                self.response_fields(value, "id", "call_id", "status")
                 return dict(value, output=self.content(value["output"], location))
             if kind in ("reasoning", "compaction"):
                 self.session.check_state("response_item", value)
                 return value
         require(False, "unknown_content_block")
+
+    def response_fields(self, value, *names):
+        validators = {
+            "id": identifier, "call_id": identifier, "name": identifier, "namespace": identifier,
+            "status": enum("in_progress", "completed", "incomplete"),
+            "phase": enum("commentary", "final_answer"),
+        }
+        for name in names:
+            if name in value:
+                validators[name](value[name])
 
     def item(self, value, location):
         require(isinstance(value, dict), "invalid_history_item")
@@ -254,6 +529,8 @@ class RequestPlan:
         roles = {"assistant", "user"} if self.protocol == MESSAGES else {"assistant", "user", "system", "developer"}
         role = value["role"]
         require(role in roles, "unknown_role")
+        if self.protocol == RESPONSES:
+            self.response_fields(value, "id", "status", "phase")
         return dict(value, content=self.content(value["content"], location, assistant=role == "assistant"))
 
     def render(self, value, choices):
@@ -322,37 +599,30 @@ class Transport:
             self._refresh()
             return self.epoch
 
-    def _session(self, session_id, recipient):
-        require(SESSION_ID.fullmatch(session_id) is not None, "invalid_session")
+    def _session(self, client_id, session_id, recipient):
+        require(CLIENT_ID.fullmatch(client_id) is not None and SESSION_ID.fullmatch(session_id) is not None,
+                "invalid_session")
         self._refresh()
-        key = (session_id, recipient)
+        key = (client_id, session_id, recipient)
         if key not in self.sessions:
             require(len(self.sessions) < 1024, "session_limit")
-            self.sessions[key] = Session(session_id, recipient, self.epoch)
+            self.sessions[key] = Session(client_id, session_id, recipient, self.epoch)
         return self.sessions[key]
 
-    def register_file(self, session_id, recipient, file_id):
+    def register_file(self, session_id, recipient, file_id, *, client_id):
         """Trusted local registration of a file verified at the same upstream."""
         require(FILE_ID.fullmatch(file_id) is not None, "invalid_file_id")
         with self.lock:
-            self._session(session_id, recipient).origins.add(origin("file", file_id))
+            self._session(client_id, session_id, recipient).origins.add(origin("file", file_id))
 
-    def prepare(self, protocol, raw, session_id, recipient, *, request_id=None):
+    def prepare(self, protocol, raw, session_id, recipient, *, client_id, request_id=None):
         value = decode(raw)
         key = ENDPOINTS[protocol]
         extra = {"system"} if protocol == MESSAGES else {"instructions", "previous_response_id"}
         shape(value, CONTROL[protocol] | extra | {key}, {key, "model"})
-        require(type(value["model"]) is str and bool(value["model"]), "invalid_model")
-        require(type(value.get("stream", False)) is bool, "invalid_stream")
         require(not any(value.get(c) is not None for c in OPAQUE_CONTROLS), "unverified_control_state")
-        require(not value.get("background"), "background_unsupported")
-        if (context := value.get("context_management")) is not None:
-            shape(context, {"edits"}, {"edits"})
-            require(isinstance(context["edits"], list) and all(
-                edit == {"type": "clear_thinking_20251015", "keep": "all"} for edit in context["edits"]
-            ), "unverified_context_edit")
         with self.lock:
-            s = self._session(session_id, recipient)
+            s = self._session(client_id, session_id, recipient)
         previous_id = value.get("previous_response_id")
         if previous_id is not None:
             s.check_state("response", previous_id)
@@ -375,14 +645,16 @@ class Transport:
         envelope = {}
         for name in sorted(value):
             content = value[name]
-            if name == key:
+            if name == key or name in OPAQUE_CONTROLS:
                 continue
             if name == "system":
                 envelope[name] = plan.content(content, "system")
-            elif name == "instructions" and content is not None:
-                envelope[name] = plan.text(content, "instructions")
+            elif name == "instructions":
+                envelope[name] = None if content is None else plan.text(content, "instructions")
+            elif name == "previous_response_id":
+                envelope[name] = content  # Verified against this client's upstream provenance above.
             else:
-                envelope[name] = content
+                envelope[name] = plan.control(name, content)
 
         def render(choices):
             remote = plan.render(projected, choices)

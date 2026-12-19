@@ -122,20 +122,22 @@ open "$HOME/Applications/Veil.app"
 
 ## 可选 V2 网关（L2 通信海关）
 
-Veil 同时提供可选的模块化本地回环网关 `veil_v2`，面向标准 **Anthropic Messages**（`/v1/messages`）与 **OpenAI Responses**（`/v1/responses`）API 通道，完全不改变现有 V1 CLI、MCP 与状态栏应用的使用方式与零依赖特性：
+可选的 `veil-v2` 本地回环网关支持标准 **Anthropic Messages**（`/v1/messages`）与 **OpenAI Responses**（`/v1/responses`）请求。V2 需要 **Python 3.11 或更高版本**。V1 需要 **Python 3.8 或更高版本**。
 
-- **Transport**：协议感知白名单代理、双视图稳定前缀、控制元数据保护、来源注册的 Thinking 签名与 `previous_response_id` 校验，以及展示流与可执行工具参数隔离的 SSE 流式还原；未知路径直接 `403` 阻断且零字节外发。
-- **Engine**：V1 确定性规则 + 密钥与中文机构名（`ORG`）规则 + 可选 **AstrLink Guard INT8**（`CPUExecutionProvider`，依赖 `onnxruntime` / `tokenizers` / `numpy`）快路径 + 段哈希增量缓存 + 中文复姓靶向触发本机 Ollama `has-4.0-0.6b` 深度复核。
+默认启动 `veil-v2 serve` 需要 **AstrLink Guard INT8 权重**和 `onnxruntime`、`tokenizers<1`、`numpy`。任一缺失都会拒绝启动。显式使用 `--no-ner` 会跳过 INT8 实体识别，仅运行规则和本机 Ollama `has-4.0-0.6b` 复姓靶向识别。此模式对无标签的非复姓姓名召回率较低。
+
+- **传输**支持协议控制字段的类型校验、允许的自由文本字段脱敏、按客户端隔离的双视图前缀，以及 Thinking 签名和 `previous_response_id` 的来源校验。SSE 展示还原与可执行工具参数隔离。未知路径返回 `403`，零字节外发。
+- **客户端会话**绑定到调用端通过 `x-api-key`、`Authorization: Bearer …` 或 `X-Veil-Client-Token` 提交的凭据。每个客户端使用独立凭据，可通过 `X-Veil-Case` 命名会话。网关使用自身配置的 API 密钥访问上游。
 - **Authority**：标准库加密持久化 SQLite WAL 映射库（`0700`/`0600`、HKDF-SHA256 + Encrypt-then-MAC HMAC-SHA256、TTL 过期清理）、属性精度格 + 加权最小击中集最小披露（MND）、能力与去向注册表 Sink Gate（禁止向 `bash`/`curl`/远程/未知工具注入真值）、SQLite WAL 发送前原子风险预留与零明文自动轮转 JSONL 审计日志。
 - **隔离 Worker**：通过非嵌套 macOS Seatbelt 隔离调用 V1 文档/表格处理（`.md`/`.txt`/`.csv`/`.xlsx`/`.docx`/`.ofd`），核验原件 SHA-256 零改动并在发布前执行独立直接标识复验门控。
 
 ```sh
-# 安装可选 `veil-v2` 启动入口（V1 默认仍保持纯标准库零依赖）
+# 使用 Python 3.11 或更高版本为 veil-v2 创建虚拟环境
+python3 -m venv .venv && .venv/bin/pip install onnxruntime 'tokenizers<1' numpy
 bash scripts/install.sh --with-v2
 
-# 可选：在仓库独立虚拟环境安装 INT8 识别运行时，并将 AstrLink Guard INT8 权重放在
-# ~/.local/share/veil/models/astrlink-guard/int8（或通过 VEIL_V2_MODEL_DIR 指定路径）
-python3 -m venv .venv && .venv/bin/pip install onnxruntime tokenizers numpy
+# 将 AstrLink Guard INT8 权重放在 ~/.local/share/veil/models/astrlink-guard/int8
+# 或用 VEIL_V2_MODEL_DIR 指定权重目录。
 
 # 启动本地网关、查看零明文状态、紧急吊销、清理过期映射或汇总审计
 veil-v2 serve --listen 127.0.0.1:8787 --upstream https://api.anthropic.com --vault-dir ~/.local/state/veil-v2
@@ -148,7 +150,11 @@ veil-v2 audit --vault-dir ~/.local/state/veil-v2
 **能力与信任边界**：
 - **L1 数据气闸**（`veil-redact`、`veil-mcp`、`Veil.app`）：覆盖显式经 Veil 处理的文件、表格与剪贴板内容。
 - **L2 通信海关**（`veil-v2`）：覆盖经本地网关路由的受支持标准 API 请求；严格不代理/MITM 个人 OAuth 订阅通道。
-- **可选 L2+ 直连套接字围栏**（`veil_v2.fence`）：可选 macOS Seatbelt 辅助配置，阻断子进程直连 TCP/UDP/DNS 并仅放行本地网关端口；**不宣称**完整系统级 L3 隔离（剪贴板 IPC 与本地/同步盘写入仍开放，且 macOS `sandbox-exec` 不可与内置沙箱嵌套）。
+- **可选 L2+ 直连套接字围栏**使用 macOS Seatbelt 启动调用端，仅允许访问本地回环网关端口，适用于无嵌套 Seatbelt 的环境。剪贴板 IPC 和本地或同步目录的写入仍然可用。
+
+```sh
+veil-v2 fence --port 8787 -- <harness-command>
+```
 
 ## 安全边界
 

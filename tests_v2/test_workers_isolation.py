@@ -38,6 +38,7 @@ class WorkerTests(unittest.TestCase):
         self.out = self.root / "output"
         self.out.mkdir()
         self.log = AuditLog(self.root / "audit.jsonl")
+        self.addCleanup(self.log.close)
         self.worker = WorkerAdapter(self.root / "vault", audit=self.log)
 
     def test_document_and_table_roundtrips(self):
@@ -67,9 +68,30 @@ class WorkerTests(unittest.TestCase):
                     self.assertEqual(json.loads(preview.read_text())["sheets"][0]["total_rows"], 1)
                 redacted = self.worker.redact(src, self.out, case=case)
                 self.assertNotIn(PHONE, read(redacted))
-                restored = self.worker.restore(redacted, self.out, case=case)
+                restored = self.worker.restore(redacted, self.root / "restored", case=case)
                 self.assertIn(text, read(restored))
                 self.assertEqual(before, (src.stat().st_mtime_ns, sha256(src.read_bytes()).digest()))
+
+    def test_source_cannot_overlap_writable_paths(self):
+        for directory, out in ((self.worker.state, self.out), (self.out, self.out)):
+            source = directory / "fixture.txt"
+            source.write_text("original")
+            alias = self.root / "output-alias"
+            alias.symlink_to(out, target_is_directory=True)
+            with patch("veil_v2.workers.subprocess.run") as spawn:
+                for destination in (out, alias, source / "child"):
+                    with self.subTest(directory=directory.name, destination=destination.name):
+                        with self.assertRaisesRegex(WorkerSecurityError, "source overlaps"):
+                            self.worker.redact(source, destination, case="fixture")
+                spawn.assert_not_called()
+            alias.unlink()
+            self.assertEqual(source.read_text(), "original")
+
+    def test_profile_denies_source_after_write_allowances(self):
+        source = self.worker.state / "fixture.txt"
+        policy = worker_profile(source, self.out, self.worker.state, regex_only=True)
+        self.assertGreater(policy.index(f'(deny file-write* (literal {json.dumps(str(source))}))'),
+                           policy.rindex("(allow file-write*"))
 
     def test_independent_gate_blocks_residual_identifier(self):
         source = self.root / "fixture.md"

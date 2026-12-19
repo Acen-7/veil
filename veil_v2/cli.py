@@ -18,6 +18,7 @@ from .audit import AUDIT_FILE, AuditLog
 from .authority import DisclosurePolicy, Ledger
 from .config import GatewayConfig, LOOPBACK
 from .engine import DetectionError, Engine
+from .fence import FenceError, execute as execute_fence
 from .gateway import CONTROL_FILE, Gateway, Upstream
 from .private_files import check_private_file, private_directory, private_fd, sync_directory
 from .vault import EncryptedVault
@@ -58,6 +59,7 @@ def serve(args):
     with ExitStack() as stack:
         directory = private_directory(config.vault_dir)
         audit = AuditLog(directory / AUDIT_FILE)
+        stack.callback(audit.close)
         token = stack.enter_context(control_token(directory))
         vault = EncryptedVault(directory, ttl_seconds=config.vault_ttl_hours * 3600)
         stack.callback(vault.close)
@@ -126,13 +128,15 @@ def parser():
     gateway.add_argument("--vault-ttl-hours", type=float)
     gateway.add_argument("--policy-mode", choices=("strict", "analysis", "mnd"))
     gateway.add_argument("--max-concurrency", type=int)
-    gateway.add_argument("--fence-mode", choices=("off", "seatbelt_opt_in"))
     gateway.add_argument("--protocol", choices=("auto", "anthropic", "openai"))
     gateway.add_argument("--upstream-key-env", choices=("OPENAI_API_KEY", "ANTHROPIC_API_KEY"))
     gateway.add_argument("--ledger", type=Path)
     gateway.add_argument("--model-dir", type=Path)
     gateway.add_argument("--no-ner", action="store_true", default=None)
     gateway.add_argument("--no-has", action="store_true", default=None)
+    fence = commands.add_parser("fence")
+    fence.add_argument("--port", required=True, type=int)
+    fence.add_argument("command", nargs=argparse.REMAINDER)
     commands.add_parser("status").add_argument("--url", required=True)
     revoke = commands.add_parser("revoke")
     revoke.add_argument("--url", required=True)
@@ -163,21 +167,21 @@ def run(args):
             raise ValueError("invalid control token file")
         return request_local(args.url, "POST", "/v2/revoke", token=token[:-1])
     directory = private_directory(args.vault_dir)
-    audit = AuditLog(directory / AUDIT_FILE)
-    if args.cmd == "audit":
-        return audit.summarize()
-    if args.cmd == "purge":
-        vault = EncryptedVault(directory)
-        try:
+    with ExitStack() as stack:
+        audit = AuditLog(directory / AUDIT_FILE)
+        stack.callback(audit.close)
+        if args.cmd == "audit":
+            return audit.summarize()
+        if args.cmd == "purge":
+            vault = EncryptedVault(directory)
+            stack.callback(vault.close)
             deleted = vault.purge_expired()
             audit.log("VAULT_PURGE", reason_code="expired")
             return {"deleted": deleted, "vault": vault.stats()}
-        finally:
-            vault.close()
-    worker = WorkerAdapter(directory, audit=audit)
-    options = {name: getattr(args, name) for name in ("case", "regex_only", "sample_rows") if hasattr(args, name)}
-    output = getattr(worker, args.operation)(args.source, args.output_dir, **options)
-    return {"output": str(output)}
+        worker = WorkerAdapter(directory, audit=audit)
+        options = {name: getattr(args, name) for name in ("case", "regex_only", "sample_rows") if hasattr(args, name)}
+        output = getattr(worker, args.operation)(args.source, args.output_dir, **options)
+        return {"output": str(output)}
 
 
 def main(argv=None):
@@ -185,10 +189,16 @@ def main(argv=None):
     try:
         if args.cmd == "serve":
             serve(args)
+        elif args.cmd == "fence":
+            command = args.command[1:] if args.command[:1] == ["--"] else args.command
+            execute_fence(args.port, command)
         else:
             print(json.dumps(run(args), ensure_ascii=True, allow_nan=False))
     except KeyboardInterrupt:
         return 0
+    except FenceError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
     except (OSError, ValueError, DetectionError, WorkerSecurityError, sqlite3.Error, http.client.HTTPException):
         print("Veil operation failed.", file=sys.stderr)
         return 1

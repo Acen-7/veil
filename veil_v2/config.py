@@ -30,7 +30,6 @@ class GatewayConfig:
     vault_ttl_hours: float = 24
     policy_mode: str = "mnd"
     max_concurrency: int = 8
-    fence_mode: str = "off"
     protocol: str = "auto"
     upstream_key_env: str | None = None
     model_dir: Path = MODEL_DIR
@@ -50,8 +49,6 @@ class GatewayConfig:
             raise ValueError("invalid vault TTL")
         if type(self.max_concurrency) is not int or not 1 <= self.max_concurrency <= 16:
             raise ValueError("invalid concurrency limit")
-        if self.fence_mode not in ("off", "seatbelt_opt_in"):
-            raise ValueError("invalid fence mode")
         if self.protocol not in ("auto", "openai", "anthropic"):
             raise ValueError("invalid protocol")
         if self.upstream_key_env not in (None, "OPENAI_API_KEY", "ANTHROPIC_API_KEY"):

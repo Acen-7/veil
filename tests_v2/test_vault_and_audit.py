@@ -2,10 +2,12 @@
 
 from concurrent.futures import ThreadPoolExecutor
 import json
+import os
 from pathlib import Path
 import stat
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from veil_v2 import AuditLog, EncryptedVault, VaultIntegrityError
 from veil_v2.authority import Rejected, Scope
@@ -100,10 +102,10 @@ class VaultTests(unittest.TestCase):
         link.symlink_to(self.directory, target_is_directory=True)
         with self.assertRaises(OSError):
             EncryptedVault(link)
-        for name in (KEY_FILE, DB_FILE, DB_FILE + "-wal", DB_FILE + "-shm"):
+        for name in (KEY_FILE, DB_FILE, ".vault.lock", DB_FILE + "-wal", DB_FILE + "-shm"):
             with self.subTest(name=name):
                 directory = self.scratch / name
-                directory.mkdir()
+                directory.mkdir(mode=0o700)
                 (directory / name).symlink_to(self.directory / KEY_FILE)
                 with self.assertRaises(OSError):
                     EncryptedVault(directory)
@@ -111,6 +113,56 @@ class VaultTests(unittest.TestCase):
         self.addCleanup(memory.close)
         token = memory.issue(self.scope, "EMAIL", VALUE)
         self.assertEqual(memory.resolve(self.scope, token), VALUE)
+
+    def test_unsafe_ancestor_and_storage_modes_are_rejected(self):
+        target = self.scratch / "target"
+        target.mkdir(mode=0o700)
+        link = self.scratch / "link-parent"
+        link.symlink_to(target, target_is_directory=True)
+        with self.assertRaises(OSError):
+            EncryptedVault(link / "vault")
+        self.assertFalse((target / "vault").exists())
+
+        writable = self.scratch / "writable-parent"
+        writable.mkdir(mode=0o700)
+        writable.chmod(0o777)
+        with self.assertRaises(PermissionError):
+            EncryptedVault(writable / "vault")
+
+        self.directory.chmod(0o755)
+        with self.assertRaises(PermissionError):
+            self.vault.stats()
+        with self.assertRaises(PermissionError):
+            self.open_vault()
+        self.directory.chmod(0o700)
+
+        for name in (KEY_FILE, ".vault.lock", DB_FILE, DB_FILE + "-wal", DB_FILE + "-shm"):
+            path = self.directory / name
+            created = not path.exists()
+            if created:
+                path.touch()
+            path.chmod(0o644)
+            with self.subTest(name=name), patch("veil_v2.vault.sqlite3.connect") as connect:
+                with self.assertRaises(PermissionError):
+                    self.open_vault()
+                connect.assert_not_called()
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o644)
+            if created:
+                path.unlink()
+            else:
+                path.chmod(0o600)
+
+    def test_pinned_vault_rejects_directory_replacement_before_sqlite_open(self):
+        token = self.vault.issue(self.scope, "EMAIL", VALUE)
+        original = self.scratch / "original"
+        self.directory.rename(original)
+        self.directory.mkdir(mode=0o700)
+        self.assertEqual(os.fstat(self.vault.dir_fd).st_ino, original.stat().st_ino)
+        with patch("veil_v2.vault.sqlite3.connect") as connect:
+            with self.assertRaises(PermissionError):
+                self.vault.resolve(self.scope, token)
+            connect.assert_not_called()
+        self.assertEqual(list(self.directory.iterdir()), [])
 
 
 class AuditTests(unittest.TestCase):
@@ -120,6 +172,7 @@ class AuditTests(unittest.TestCase):
 
     def test_atomic_rotation_and_summary(self):
         log = AuditLog(self.path, max_lines=3)
+        self.addCleanup(log.close)
         with ThreadPoolExecutor(max_workers=4) as pool:
             list(pool.map(lambda n: log.log("EGRESS_ALLOW", latency_ms=n, entity_counts={"EMAIL": 1}), range(6)))
         self.assertEqual(len(self.path.read_bytes().splitlines()), 3)
@@ -135,6 +188,7 @@ class AuditTests(unittest.TestCase):
 
     def test_reject_unknown_fields_plaintext_nested_keys_and_symlinks(self):
         log = AuditLog(self.path)
+        self.addCleanup(log.close)
         for fields in ({"body": VALUE}, {"recipient": VALUE}, {"request_id": VALUE},
                        {"reason_code": "synthetic-name"}, {"reason_code": VALUE},
                        {"entity_counts": {VALUE: 1}}, {"entity_counts": {"EMAIL": True}},
@@ -151,3 +205,34 @@ class AuditTests(unittest.TestCase):
         link.symlink_to(self.path)
         with self.assertRaises(OSError):
             AuditLog(link)
+
+
+    def test_pinned_audit_rejects_directory_replacement(self):
+        directory = self.scratch / "audit"
+        log = AuditLog(directory / "events", max_lines=1)
+        self.addCleanup(log.close)
+        log.log("EGRESS_ALLOW")
+        original = self.scratch / "original"
+        directory.rename(original)
+        directory.mkdir(mode=0o700)
+        self.assertEqual(os.fstat(log.dir_fd).st_ino, original.stat().st_ino)
+        with self.assertRaises(PermissionError):
+            log.log("EGRESS_ALLOW")
+        with self.assertRaises(PermissionError):
+            log.summarize()
+        self.assertEqual(list(directory.iterdir()), [])
+        self.assertEqual(len((original / "events").read_bytes().splitlines()), 1)
+
+    def test_audit_rejects_insecure_file_and_rotates_relative_to_pinned_fd(self):
+        log = AuditLog(self.path, max_lines=1)
+        self.addCleanup(log.close)
+        log.log("EGRESS_ALLOW")
+        self.path.chmod(0o644)
+        with self.assertRaises(PermissionError):
+            log.log("EGRESS_ALLOW")
+        self.path.chmod(0o600)
+        with patch("veil_v2.private_files.os.replace", wraps=os.replace) as replace:
+            log.log("EGRESS_ALLOW")
+        self.assertEqual(replace.call_count, 2)
+        for call in replace.call_args_list:
+            self.assertEqual(call.kwargs, {"src_dir_fd": log.dir_fd, "dst_dir_fd": log.dir_fd})
