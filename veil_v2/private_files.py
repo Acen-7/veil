@@ -195,6 +195,8 @@ class PrivateSQLite:
                 if before_connect is not None:
                     before_connect(fd, info)
                 self.verify()
+                if not hasattr(sqlite3.Connection, "setconfig"):
+                    raise RuntimeError("Veil V2 persistent SQLite storage requires Python 3.12 or later")
                 self.db = sqlite3.connect(self.path.as_uri() + "?mode=rw", uri=True, timeout=10,
                                           isolation_level=None, check_same_thread=False)
                 self.verify()
@@ -268,7 +270,7 @@ class PrivateSQLite:
             try:
                 with self._file_lock():
                     if self.db is not None:
-                        if self.private_dir is not None and hasattr(self.db, "setconfig"):
+                        if self.private_dir is not None:
                             try:
                                 self.verify()
                             except (OSError, ValueError):

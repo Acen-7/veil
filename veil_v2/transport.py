@@ -354,7 +354,15 @@ class RequestPlan:
             return value
 
         def bound(value):
-            require(type(value) in (int, float) and not rules(str(value)), "invalid_schema_bound")
+            require(type(value) in (int, float), "invalid_schema_bound")
+            text = str(value)
+            require(len(text) <= 256 and not rules(text), "invalid_schema_bound")
+            self.screened_literal(text)
+            return value
+
+        def schema_count(value):
+            integer(value)
+            self.screened_literal(str(value))
             return value
 
         schema_type = enum(*SCHEMA_TYPES)
@@ -377,7 +385,7 @@ class RequestPlan:
             "anyOf": lambda v: alternatives(v, "anyOf"),
             "oneOf": lambda v: alternatives(v, "oneOf"),
             "allOf": lambda v: alternatives(v, "allOf"),
-            "minLength": integer, "maxLength": integer, "minItems": integer, "maxItems": integer,
+            "minLength": schema_count, "maxLength": schema_count, "minItems": schema_count, "maxItems": schema_count,
             "minimum": bound, "maximum": bound, "exclusiveMinimum": bound, "exclusiveMaximum": bound,
             "format": enum("date", "date-time", "duration", "email", "hostname", "ipv4", "ipv6",
                            "time", "uri", "uuid"),

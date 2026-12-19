@@ -122,7 +122,7 @@ open "$HOME/Applications/Veil.app"
 
 ## 可选 V2 网关（L2 通信海关）
 
-可选的 `veil-v2` 本地回环网关支持标准 **Anthropic Messages**（`/v1/messages`）与 **OpenAI Responses**（`/v1/responses`）请求。V2 需要 **Python 3.11 或更高版本**。V1 需要 **Python 3.8 或更高版本**。
+可选的 `veil-v2` 本地回环网关支持标准 **Anthropic Messages**（`/v1/messages`）与 **OpenAI Responses**（`/v1/responses`）请求。V2 需要 **Python 3.12 或更高版本**。V1 需要 **Python 3.8 或更高版本**。
 
 默认启动 `veil-v2 serve` 需要 **AstrLink Guard INT8 权重**和 `onnxruntime`、`tokenizers<1`、`numpy`。任一缺失都会拒绝启动。显式使用 `--no-ner` 会跳过 INT8 实体识别，仅运行规则和本机 Ollama `has-4.0-0.6b` 复姓靶向识别。此模式对无标签的非复姓姓名召回率较低。
 
@@ -134,7 +134,7 @@ open "$HOME/Applications/Veil.app"
 - **隔离 Worker**：通过非嵌套 macOS Seatbelt 隔离调用 V1 文档/表格处理（`.md`/`.txt`/`.csv`/`.xlsx`/`.docx`/`.ofd`），核验原件 SHA-256 零改动并在发布前执行独立直接标识复验门控。
 
 ```sh
-# 使用 Python 3.11 或更高版本为 veil-v2 创建虚拟环境
+# 使用 Python 3.12 或更高版本为 veil-v2 创建虚拟环境
 python3 -m venv .venv && .venv/bin/pip install onnxruntime 'tokenizers<1' numpy
 bash scripts/install.sh --with-v2
 

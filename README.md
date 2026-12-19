@@ -114,7 +114,7 @@ To build just the app, run `bash menubar/build.sh`. Set `INSTALL_DIR` to change 
 
 ## Optional V2 Gateway (L2 Communication Customs)
 
-The optional `veil-v2` loopback gateway supports standard **Anthropic Messages** (`/v1/messages`) and **OpenAI Responses** (`/v1/responses`) requests. V2 requires **Python 3.11 or later**. V1 requires **Python 3.8 or later**.
+The optional `veil-v2` loopback gateway supports standard **Anthropic Messages** (`/v1/messages`) and **OpenAI Responses** (`/v1/responses`) requests. V2 requires **Python 3.12 or later**. V1 requires **Python 3.8 or later**.
 
 By default, `veil-v2 serve` requires **AstrLink Guard INT8 weights** and the `onnxruntime`, `tokenizers<1`, and `numpy` packages. Startup fails closed if any are missing. Use `--no-ner` to skip INT8 NER and run rules plus targeted compound-surname detection with local Ollama `has-4.0-0.6b`. This mode has lower recall for unlabeled names without compound surnames.
 
@@ -126,7 +126,7 @@ By default, `veil-v2 serve` requires **AstrLink Guard INT8 weights** and the `on
 - **Isolated Workers**: Subprocess adapter running V1 `.md`/`.txt`/`.csv`/`.xlsx`/`.docx`/`.ofd` redaction inside non-nested macOS Seatbelt with source SHA-256 immutability checks and an independent post-worker direct-ID verification gate.
 
 ```sh
-# Use a Python 3.11+ interpreter to create the environment used by veil-v2
+# Use a Python 3.12+ interpreter to create the environment used by veil-v2
 python3 -m venv .venv && .venv/bin/pip install onnxruntime 'tokenizers<1' numpy
 bash scripts/install.sh --with-v2
 

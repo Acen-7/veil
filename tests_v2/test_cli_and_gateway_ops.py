@@ -114,7 +114,7 @@ class OpsTests(unittest.TestCase):
         bin_dir.mkdir()
         (bin_dir / "python3").write_text("""#!/bin/sh
 case "$3" in
-    *"3, 11"*) exit 1 ;;
+    *"3, 12"*) exit 1 ;;
     *) exit 0 ;;
 esac
 """)
@@ -138,7 +138,7 @@ esac
         for bad_python in ("", str(bin_dir / "python3"), str(bin_dir / "missing")):
             result = run(installer + ["--with-v2"], {"VEIL_V2_PYTHON": bad_python})
             self.assertEqual(result.returncode, 1)
-            self.assertIn("Veil V2 requires Python 3.11 or later", result.stderr)
+            self.assertIn("Veil V2 requires Python 3.12 or later", result.stderr)
             self.assertFalse(link.is_symlink())
         venv_bin = checkout / ".venv" / "bin"
         venv_bin.mkdir(parents=True)

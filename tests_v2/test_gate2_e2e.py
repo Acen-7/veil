@@ -566,13 +566,18 @@ class Gate2(unittest.TestCase):
     def test_detector_flags_caller_defined_identifiers_even_with_valid_syntax(self):
         marker = "SyntheticPerson"
         literal = f"fixture-{marker}"
+        flagged_num = 424242
 
         def fixture_ner(text):
-            return [Span(*match.span(), "PERSON") for match in re.finditer(marker, text)]
+            spans = [Span(*match.span(), "PERSON") for match in re.finditer(marker, text)]
+            spans.extend(Span(*match.span(), "IDENT") for match in re.finditer(str(flagged_num), text))
+            return spans
 
         engine = Engine(ner=fixture_ner, enable_has_fallback=False)
         self.assertFalse(rules(literal))
+        self.assertFalse(rules(str(flagged_num)))
         self.assertTrue(engine.detect(literal))
+        self.assertTrue(engine.detect(str(flagged_num)))
         controls = {
             "metadata key": {"metadata": {literal: "safe"}},
             "client metadata key": {"client_metadata": {literal: "safe"}},
@@ -586,6 +591,15 @@ class Gate2(unittest.TestCase):
             }}]},
             "schema enum": {"tools": [{"type": "function", "name": "lookup", "parameters": {
                 "enum": [literal],
+            }}]},
+            "schema minimum bound": {"tools": [{"type": "function", "name": "lookup", "parameters": {
+                "minimum": flagged_num,
+            }}]},
+            "schema maximum bound": {"tools": [{"type": "function", "name": "lookup", "parameters": {
+                "maximum": flagged_num,
+            }}]},
+            "schema maxLength count": {"tools": [{"type": "function", "name": "lookup", "parameters": {
+                "maxLength": flagged_num,
             }}]},
             "schema reference": {"tools": [{"type": "function", "name": "lookup", "parameters": {
                 "$ref": f"#/$defs/{literal}",

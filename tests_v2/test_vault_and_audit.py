@@ -287,8 +287,6 @@ class PinnedSQLiteTests(unittest.TestCase):
 
     def test_storage_checks_precede_wal_cleanup_on_close(self):
         with Ledger(self.scratch / "db") as ledger:
-            if not hasattr(sqlite3.Connection, "setconfig"):
-                return
             sidecar = self.scratch / "db-wal"
             sidecar.rename(self.scratch / "db-wal.original")
             sidecar.write_bytes(b"fixture")
