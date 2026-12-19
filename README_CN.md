@@ -127,7 +127,9 @@ open "$HOME/Applications/Veil.app"
 默认启动 `veil-v2 serve` 需要 **AstrLink Guard INT8 权重**和 `onnxruntime`、`tokenizers<1`、`numpy`。任一缺失都会拒绝启动。显式使用 `--no-ner` 会跳过 INT8 实体识别，仅运行规则和本机 Ollama `has-4.0-0.6b` 复姓靶向识别。此模式对无标签的非复姓姓名召回率较低。
 
 - **传输**支持协议控制字段的类型校验、允许的自由文本字段脱敏、按客户端隔离的双视图前缀，以及 Thinking 签名和 `previous_response_id` 的来源校验。SSE 展示还原与可执行工具参数隔离。未知路径返回 `403`，零字节外发。
-- **客户端会话**绑定到调用端通过 `x-api-key`、`Authorization: Bearer …` 或 `X-Veil-Client-Token` 提交的凭据。每个客户端使用独立凭据，可通过 `X-Veil-Case` 命名会话。网关使用自身配置的 API 密钥访问上游。
+- **客户端会话**需要通过 `x-api-key`、`Authorization: Bearer …` 或 `X-Veil-Client-Token` 提交网关授权令牌，可用 `X-Veil-Case` 命名会话。
+  `serve` 默认在映射库目录生成权限为 `0600` 的 `client.token`，正常退出时删除。多个客户端可用逗号分隔的 `VEIL_V2_CLIENT_TOKENS` 或 JSON `client_tokens` 数组配置独立令牌。
+  网关使用自身配置的 API 密钥访问上游。
 - **Authority**：标准库加密持久化 SQLite WAL 映射库（`0700`/`0600`、HKDF-SHA256 + Encrypt-then-MAC HMAC-SHA256、TTL 过期清理）、属性精度格 + 加权最小击中集最小披露（MND）、能力与去向注册表 Sink Gate（禁止向 `bash`/`curl`/远程/未知工具注入真值）、SQLite WAL 发送前原子风险预留与零明文自动轮转 JSONL 审计日志。
 - **隔离 Worker**：通过非嵌套 macOS Seatbelt 隔离调用 V1 文档/表格处理（`.md`/`.txt`/`.csv`/`.xlsx`/`.docx`/`.ofd`），核验原件 SHA-256 零改动并在发布前执行独立直接标识复验门控。
 

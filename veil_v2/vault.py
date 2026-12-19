@@ -2,22 +2,19 @@
 
 import base64
 import binascii
-from contextlib import contextmanager
-import fcntl
 from hashlib import sha256
 import hmac
 import json
 import math
 import os
+from pathlib import Path
 import secrets
-import sqlite3
 import sys
-from threading import RLock
 from time import time
 
 from .authority import LATTICE, Rejected, require
 from .engine import DIRECT_IDS
-from .private_files import open_at, pin_directory, stat_at, verify_dir_fd
+from .private_files import PrivateDir, PrivateSQLite, open_at
 
 KEY_FILE = "vault.key"
 DB_FILE = "vault.sqlite3"
@@ -56,50 +53,50 @@ class EncryptedVault:
             raise ValueError("invalid vault TTL")
         if key is not None and (vault_dir is not None or type(key) is not bytes or len(key) != 32):
             raise ValueError("injected keys require an in-memory vault and 32 bytes")
-        self.lock = RLock()
         self.ttl_seconds = ttl_seconds
         self.clock = clock
-        self.memory = None
-        self.dir_fd = None
-        self.path = None
+        pinned = vault_dir if isinstance(vault_dir, PrivateDir) else None
+        directory = pinned.path if pinned is not None else vault_dir
+        path = Path(directory) / DB_FILE if directory is not None else None
+        if directory is None:
+            self.key = key if key is not None else secrets.token_bytes(32)
+        self.storage = PrivateSQLite(path, ".vault.lock", private_dir=pinned, before_connect=self._load_key)
+        self.path = self.storage.path
+        self.private_dir = self.storage.private_dir
         try:
-            if vault_dir is None:
-                self.key = key if key is not None else secrets.token_bytes(32)
-                self.memory = sqlite3.connect(":memory:", isolation_level=None, check_same_thread=False)
-            else:
-                self.directory, self.dir_fd, self.dir_identity = pin_directory(vault_dir)
-                self.path = self.directory / DB_FILE
-            with self._connection(initialize=True) as db:
+            with self._connection() as db:
                 self._initialize(db)
         except BaseException:
             self.close()
             raise
 
-    def _load_key(self):
+    @property
+    def dir_fd(self):
+        return self.private_dir.dir_fd if self.private_dir is not None else None
+
+    def _load_key(self, dir_fd, db_info):
         try:
-            fd = open_at(self.dir_fd, KEY_FILE, os.O_RDONLY)
+            fd = open_at(dir_fd, KEY_FILE, os.O_RDONLY)
         except FileNotFoundError:
             # A missing key for an existing DB requires operator recovery.
-            if stat_at(self.dir_fd, DB_FILE).st_size:
+            if db_info.st_size:
                 raise VaultIntegrityError("vault_key_missing") from None
-            fd = open_at(self.dir_fd, KEY_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+            fd = open_at(dir_fd, KEY_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
             with os.fdopen(fd, "wb") as handle:
                 handle.write(secrets.token_bytes(32))
                 handle.flush()
                 os.fsync(handle.fileno())
-            os.fsync(self.dir_fd)
-            fd = open_at(self.dir_fd, KEY_FILE, os.O_RDONLY)
+            os.fsync(dir_fd)
+            fd = open_at(dir_fd, KEY_FILE, os.O_RDONLY)
         with os.fdopen(fd, "rb") as handle:
             key = handle.read(33)
         if len(key) != 32:
             raise VaultIntegrityError("invalid_vault_key")
-        return key
+        self.key = key
 
     def _initialize(self, db):
         self.index_key = derive(self.key, bytes(32), b"blind-index")
         verifier = derive(self.key, bytes(32), b"database-check")
-        if self.path is not None and db.execute("PRAGMA journal_mode=WAL").fetchone()[0] != "wal":
-            raise OSError("vault WAL unavailable")
         db.executescript("""
             CREATE TABLE IF NOT EXISTS vault_metadata (
                 singleton INTEGER PRIMARY KEY CHECK (singleton=1), verifier BLOB NOT NULL
@@ -120,55 +117,8 @@ class EncryptedVault:
         if not isinstance(saved, bytes) or not hmac.compare_digest(saved, verifier):
             raise VaultIntegrityError("invalid_vault_key")
 
-    def _check_storage(self, *, missing_db_ok=False):
-        verify_dir_fd(self.dir_fd, self.directory, self.dir_identity)
-        stat_at(self.dir_fd, DB_FILE, missing_ok=missing_db_ok)
-        for suffix in ("-wal", "-shm", "-journal"):
-            stat_at(self.dir_fd, DB_FILE + suffix, missing_ok=True)
-
-    @contextmanager
-    def _database(self, *, initialize):
-        if self.path is None:
-            if self.memory is None:
-                raise ValueError("vault is closed")
-            yield self.memory
-            return
-        if self.dir_fd is None:
-            raise ValueError("vault is closed")
-        verify_dir_fd(self.dir_fd, self.directory, self.dir_identity)
-        fd = open_at(self.dir_fd, ".vault.lock", os.O_RDWR | os.O_CREAT)
-        with os.fdopen(fd, "rb+") as owner:
-            fcntl.flock(owner, fcntl.LOCK_EX)
-            self._check_storage(missing_db_ok=initialize)
-            if initialize:
-                os.close(open_at(self.dir_fd, DB_FILE, os.O_RDWR | os.O_CREAT))
-                self.key = self._load_key()
-                self._check_storage()
-            # sqlite3 opens by name. Verify the canonical directory and its
-            # DB entries under the exclusive lock, then require an existing DB.
-            db = sqlite3.connect(self.path.as_uri() + "?mode=rw", uri=True, timeout=10, isolation_level=None)
-            try:
-                self._check_storage()
-                yield db
-            finally:
-                db.close()
-
-    @contextmanager
-    def _connection(self, *, write=False, initialize=False):
-        with self.lock, self._database(initialize=initialize) as db:
-            db.execute("PRAGMA synchronous=FULL")
-            if write:
-                db.execute("BEGIN IMMEDIATE")
-            try:
-                yield db
-                if self.path is not None:
-                    self._check_storage()
-                if write:
-                    db.commit()
-            except BaseException:
-                if write:
-                    db.rollback()
-                raise
+    def _connection(self, *, write=False):
+        return self.storage.transaction(write=write)
 
     def _scope(self, scope):
         return (scope.case_id, scope.recipient_id, scope.entity_context)
@@ -270,10 +220,10 @@ class EncryptedVault:
         return {"active": active, "expired": expired, "cases": cases}
 
     def close(self):
-        with self.lock:
-            if self.memory is not None:
-                self.memory.close()
-                self.memory = None
-            if self.dir_fd is not None:
-                os.close(self.dir_fd)
-                self.dir_fd = None
+        self.storage.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()

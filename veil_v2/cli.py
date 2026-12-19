@@ -19,8 +19,8 @@ from .authority import DisclosurePolicy, Ledger
 from .config import GatewayConfig, LOOPBACK
 from .engine import DetectionError, Engine
 from .fence import FenceError, execute as execute_fence
-from .gateway import CONTROL_FILE, Gateway, Upstream
-from .private_files import check_private_file, private_directory, private_fd, sync_directory
+from .gateway import CLIENT_FILE, CONTROL_FILE, Gateway, Upstream
+from .private_files import PrivateDir, atomic_replace_at, open_at, private_directory, stat_at
 from .vault import EncryptedVault
 from .workers import WorkerAdapter, WorkerSecurityError
 
@@ -28,25 +28,23 @@ DEFAULT_DIR = Path(".veil-v2")
 
 
 @contextmanager
-def control_token(directory):
-    path = directory / CONTROL_FILE
-    lock = directory / ".control.lock"
-    with os.fdopen(private_fd(lock, os.O_CREAT | os.O_RDWR), "rb+") as owner:
-        fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        check_private_file(path)
-        path.unlink(missing_ok=True)
-        token = secrets.token_hex(24)
-        fd = private_fd(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        try:
-            with os.fdopen(fd, "wb") as handle:
-                handle.write(token.encode("ascii") + b"\n")
-                handle.flush()
-                os.fsync(handle.fileno())
-            sync_directory(directory)
-            yield token
-        finally:
-            path.unlink(missing_ok=True)
-            sync_directory(directory)
+def temporary_token(directory, name):
+    directory.verify()
+    fd = directory.dir_fd
+    stat_at(fd, name, missing_ok=True)
+    token = secrets.token_hex(24)
+    atomic_replace_at(fd, name, token.encode("ascii") + b"\n")
+    original = stat_at(fd, name)
+    try:
+        yield token
+    finally:
+        directory.verify()
+        current = stat_at(fd, name, missing_ok=True)
+        if current is not None:
+            if (current.st_dev, current.st_ino) != (original.st_dev, original.st_ino):
+                raise PermissionError("token file identity changed")
+            os.unlink(name, dir_fd=fd)
+            os.fsync(fd)
 
 
 def serve(args):
@@ -57,22 +55,25 @@ def serve(args):
     engine = Engine(use_ner=not config.no_ner, model_dir=config.model_dir,
                     enable_has_fallback=not config.no_has, workers=config.max_concurrency)
     with ExitStack() as stack:
-        directory = private_directory(config.vault_dir)
-        audit = AuditLog(directory / AUDIT_FILE)
+        directory = stack.enter_context(PrivateDir(config.vault_dir))
+        owner = stack.enter_context(os.fdopen(open_at(directory.dir_fd, ".control.lock", os.O_CREAT | os.O_RDWR), "rb+"))
+        fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        audit = AuditLog(directory.path / AUDIT_FILE)
         stack.callback(audit.close)
-        token = stack.enter_context(control_token(directory))
-        vault = EncryptedVault(directory, ttl_seconds=config.vault_ttl_hours * 3600)
-        stack.callback(vault.close)
+        token = stack.enter_context(temporary_token(directory, CONTROL_FILE))
+        clients = config.client_tokens
+        if clients is None:
+            clients = (stack.enter_context(temporary_token(directory, CLIENT_FILE)),)
+        vault = stack.enter_context(EncryptedVault(directory, ttl_seconds=config.vault_ttl_hours * 3600))
         policy = DisclosurePolicy(mask_org=config.policy_mode != "analysis",
                                   mask_attributes=config.policy_mode == "strict")
-        ledger_path = config.ledger if config.ledger is not None else directory / "ledger.sqlite3"
-        for suffix in ("", ".owner", "-wal", "-shm", "-journal"):
-            check_private_file(ledger_path.with_name(ledger_path.name + suffix))
-        ledger = Ledger(ledger_path, policy)
-        stack.callback(ledger.close)
+        ledger_path = config.ledger.absolute() if config.ledger is not None else directory.path / "ledger.sqlite3"
+        ledger_dir = directory if ledger_path.parent == directory.path else None
+        ledger = stack.enter_context(Ledger(ledger_path, policy, private_dir=ledger_dir))
         server = stack.enter_context(Gateway(
             (config.listen_host, config.listen_port), upstream, engine, ledger, protocol=config.protocol,
             workers=config.max_concurrency, vault=vault, audit=audit, control_token=token, config=config,
+            client_tokens=clients,
         ))
 
         def on_hangup(*_):
@@ -161,7 +162,9 @@ def run(args):
     if args.cmd == "status":
         return request_local(args.url, "GET", "/v2/status")
     if args.cmd == "revoke":
-        with os.fdopen(private_fd(args.vault_dir / CONTROL_FILE, os.O_RDONLY), "rb") as handle:
+        with PrivateDir(args.vault_dir, create=False) as directory, os.fdopen(
+            open_at(directory.dir_fd, CONTROL_FILE, os.O_RDONLY), "rb",
+        ) as handle:
             token = handle.read(50).decode("ascii")
         if re.fullmatch(r"[0-9a-f]{48}\n", token) is None:
             raise ValueError("invalid control token file")

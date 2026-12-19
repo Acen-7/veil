@@ -21,12 +21,12 @@ import unittest
 from unittest.mock import patch
 from urllib.parse import urlsplit
 
-from test_gate2_e2e import CLIENT_KEY, EMAIL, NAME, PHONE, ROOT, MockCloud, request_for, running
+from test_gate2_e2e import CLIENT_KEY, OTHER_CLIENT_KEY, EMAIL, NAME, PHONE, ROOT, MockCloud, request_for, running
 from veil_v2 import AuditLog, EncryptedVault, GatewayConfig
 from veil_v2.authority import Ledger, Scope
 from veil_v2.engine import DetectionError, Engine, Span
 from veil_v2.fence import SEATBELT, profile
-from veil_v2.gateway import CONTROL_FILE, Gateway, Upstream
+from veil_v2.gateway import CLIENT_FILE, CONTROL_FILE, Gateway, Upstream
 from veil_v2.transport import RESPONSES, wire
 
 
@@ -82,16 +82,21 @@ class OpsTests(unittest.TestCase):
     def test_json_env_and_cli_override_validation(self):
         config = self.root / "config.json"
         config.write_text(json.dumps({"upstream_url": "http://localhost:8080", "policy_mode": "analysis",
-                                      "max_concurrency": 2}))
+                                      "max_concurrency": 2, "client_tokens": [CLIENT_KEY]}))
         settings = GatewayConfig.load(config, environ={"VEIL_VAULT_TTL_HOURS": "0.5", "VEIL_MAX_CONCURRENCY": "3"},
                                       listen="[::1]:0", max_concurrency=4)
         self.assertEqual((settings.listen_host, settings.listen_port, settings.policy_mode,
                           settings.max_concurrency, settings.vault_ttl_hours), ("::1", 0, "analysis", 4, .5))
         self.assertNotIn("api_key", asdict(settings))
+        self.assertEqual(settings.client_tokens, {CLIENT_KEY})
+        self.assertNotIn(CLIENT_KEY, repr(settings))
+        from_env = GatewayConfig.load(config, environ={"VEIL_V2_CLIENT_TOKENS": OTHER_CLIENT_KEY})
+        self.assertEqual(from_env.client_tokens, {OTHER_CLIENT_KEY})
         for override in ({"listen_host": "0.0.0.0"}, {"upstream_url": "http://example.invalid"},
                          {"upstream_url": "http://localhost:65536"}, {"policy_mode": "passthrough"},
                          {"vault_ttl_hours": float("inf")}, {"vault_ttl_hours": 0},
-                         {"max_concurrency": 17}, {"fence_mode": "seatbelt_opt_in"}):
+                         {"max_concurrency": 17}, {"fence_mode": "seatbelt_opt_in"},
+                         {"client_tokens": []}, {"client_tokens": ["invalid token"]}):
             with self.subTest(override=override), self.assertRaises(ValueError):
                 GatewayConfig.load(config, environ={}, **override)
 
@@ -193,11 +198,15 @@ else:
         self.assertFalse(self.vault.exists())
 
     def test_serve_status_revoke_sighup_purge_and_audit(self):
-        headers = {"Content-Type": "application/json", "x-api-key": CLIENT_KEY}
         sample = {"model": "fixture-v2", "input": EMAIL}
         with cloud_server() as (cloud, upstream), self.serve(upstream) as (process, url):
             tokenfile = self.vault / CONTROL_FILE
+            clientfile = self.vault / CLIENT_FILE
             self.assertEqual(stat.S_IMODE(tokenfile.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(clientfile.stat().st_mode), 0o600)
+            client_token = clientfile.read_text().strip()
+            self.assertRegex(client_token, r"^[a-f0-9]{48}$")
+            headers = {"Content-Type": "application/json", "x-api-key": client_token}
             status, request_id, health = http(url, "GET", "/healthz")
             self.assertEqual(status, 200)
             self.assertTrue(health["ok"])
@@ -218,6 +227,7 @@ else:
             self.assertEqual(status["protocol_allowlist"], ["/v1/messages", RESPONSES])
             self.assertNotIn(EMAIL, json.dumps(status))
             self.assertNotIn(tokenfile.read_text().strip(), json.dumps(status))
+            self.assertNotIn(client_token, json.dumps(status))
             self.assertTrue(any(event["request_id"] == request_id for event in status["audit"]["recent"]
                                 if event["event"] == "EGRESS_ALLOW"))
             revoked = self.invoke("revoke", "--url", url, "--vault-dir", self.vault)
@@ -242,12 +252,27 @@ else:
                 expired.close()
             self.assertEqual(self.invoke("purge", "--vault-dir", self.vault)["deleted"], 1)
         self.assertFalse(tokenfile.exists())
+        self.assertFalse(clientfile.exists())
         recent = self.invoke("audit", "--vault-dir", self.vault)
         self.assertEqual(recent["events"]["POLICY_REVOKED"], 2)
         self.assertEqual(recent["events"]["GATEWAY_START"], 1)
         self.assertEqual(recent["events"]["GATEWAY_STOP"], 1)
         self.assertEqual(recent["events"]["VAULT_PURGE"], 1)
         self.assertNotIn(EMAIL, json.dumps(recent))
+
+    def test_serve_authenticates_explicit_client_tokens_from_environment(self):
+        self.env["VEIL_V2_CLIENT_TOKENS"] = f"{CLIENT_KEY},{OTHER_CLIENT_KEY}"
+        sample = wire({"model": "fixture-v2", "input": "fixture"})
+        with cloud_server() as (cloud, upstream), self.serve(upstream) as (_, url):
+            self.assertFalse((self.vault / CLIENT_FILE).exists())
+            headers = {"Content-Type": "application/json"}
+            self.assertEqual(http(url, "POST", RESPONSES, body=sample,
+                                  headers=headers | {"x-api-key": "unknown-client"})[0], 401)
+            self.assertEqual(cloud.captures, [])
+            for token in (CLIENT_KEY, OTHER_CLIENT_KEY):
+                self.assertEqual(http(url, "POST", RESPONSES, body=sample,
+                                      headers=headers | {"Authorization": f"Bearer {token}"})[0], 200)
+            self.assertEqual(len(cloud.captures), 2)
 
     def test_detector_fail_closed_and_egress_audit(self):
         ledger = Ledger(self.root / "ledger.sqlite3")
@@ -257,7 +282,8 @@ else:
         self.addCleanup(audit.close)
         headers = {"Content-Type": "application/json", "x-api-key": CLIENT_KEY}
         with cloud_server() as (cloud, upstream):
-            with running(Gateway(("127.0.0.1", 0), Upstream(upstream), engine, ledger, audit=audit)) as gateway:
+            with running(Gateway(("127.0.0.1", 0), Upstream(upstream), engine, ledger, audit=audit,
+                                 client_tokens={CLIENT_KEY})) as gateway:
                 url = f"http://127.0.0.1:{gateway.server_port}"
                 sample = {"model": "fixture-v2", "input": EMAIL}
                 self.assertTrue(engine.slots.acquire(blocking=False))
@@ -283,11 +309,14 @@ else:
         audit = AuditLog(self.root / "audit.jsonl")
         self.addCleanup(audit.close)
         with cloud_server() as (_, upstream), running(
-            Gateway(("127.0.0.1", 0), Upstream(upstream), engine, ledger, audit=audit)
+            Gateway(("127.0.0.1", 0), Upstream(upstream), engine, ledger, audit=audit,
+                    config=GatewayConfig(upstream, client_tokens={CLIENT_KEY}))
         ) as gateway:
             url = f"http://127.0.0.1:{gateway.server_port}"
             body = request_for(RESPONSES, text=NAME, model="tool:plaintext")
-            with patch.object(engine, "detect", return_value=(Span(0, len(NAME), "PERSON"),)):
+            with patch.object(engine, "detect", side_effect=lambda value, **_: (
+                (Span(0, len(NAME), "PERSON"),) if value == NAME else ()
+            )):
                 status, request_id, response = http(url, "POST", RESPONSES,
                                                    body=wire(body), headers={"Content-Type": "application/json", "x-api-key": CLIENT_KEY})
             self.assertEqual(status, 502)

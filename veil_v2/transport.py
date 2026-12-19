@@ -89,11 +89,6 @@ INCLUDE_FIELDS = (
 )
 
 
-def identifier(value, pattern=IDENTIFIER):
-    require(type(value) is str and pattern.fullmatch(value) and not rules(value), "unsafe_protocol_identifier")
-    return value
-
-
 def enum(*choices):
     def validate(value):
         require(type(value) is str and value in choices, "invalid_protocol_enum")
@@ -134,11 +129,11 @@ def cache_control(value):
     return object_fields(value, {"type": enum("ephemeral"), "ttl": enum("5m", "1h")}, {"type"})
 
 
-def tool_choice(value, protocol):
+def tool_choice(value, protocol, validate_name):
     if type(value) is str:
         return enum("auto", "none", "required", "any")(value)
     types = ("function",) if protocol == RESPONSES else ("tool", "auto", "none", "any")
-    fields = {"type": enum(*types), "name": identifier}
+    fields = {"type": enum(*types), "name": validate_name}
     if protocol == MESSAGES:
         fields["disable_parallel_tool_use"] = boolean
     value = object_fields(value, fields, {"type"})
@@ -160,10 +155,8 @@ def context_edit(value):
     return object_fields(value, {"type": enum("clear_thinking_20251015"), "keep": enum("all")}, {"type", "keep"})
 
 
+IDENTIFIER_CONTROLS = {"model", "prompt_cache_key", "safety_identifier"}
 CONTROL_VALIDATORS = {
-    "model": identifier,
-    "prompt_cache_key": identifier,
-    "safety_identifier": identifier,
     "stream": boolean,
     "store": boolean,
     "parallel_tool_calls": boolean,
@@ -294,16 +287,23 @@ class RequestPlan:
         parts.append(text[cursor:])
         return parts
 
+    def screened_literal(self, value):
+        require(not self.transport.engine.detect(value, policy_version=self.session.epoch),
+                "sensitive_identifier_rejected")
+        return value
+
+    def identifier(self, value, pattern=IDENTIFIER):
+        require(type(value) is str and len(value) <= 128, "unsafe_protocol_identifier")
+        self.screened_literal(value)
+        require(pattern.fullmatch(value), "unsafe_protocol_identifier")
+        return value
+
     def data(self, value, location):
         if isinstance(value, dict):
             result = {}
             for i, (key, element) in enumerate(value.items()):
                 require("[[" not in key and "]]" not in key, "unsafe_data_key")
-                # Schema keys stay byte-identical. User-controlled argument
-                # keys that themselves carry an identifier are rejected.
-                key_spans = (rules(key) if key.isascii() else
-                             self.transport.engine.detect(key, policy_version=self.session.epoch))
-                require(not any(s.label in DIRECT_IDS for s in key_spans), "unsafe_data_key")
+                self.screened_literal(key)
                 result[key] = self.data(element, f"{location}.{i}")
             return result
         if isinstance(value, list):
@@ -320,7 +320,7 @@ class RequestPlan:
         require(type(value) is dict, "invalid_metadata")
         result = {}
         for i, (name, item) in enumerate(value.items()):
-            identifier(name, SLUG)
+            self.identifier(name, SLUG)
             require(type(item) in (str, int, float, bool), "invalid_metadata_value")
             result[name] = self.data(item, f"{location}.{i}")
         return result
@@ -329,9 +329,8 @@ class RequestPlan:
         require(value is None or type(value) in (str, int, float, bool), "invalid_schema_literal")
         if type(value) in (str, int, float):
             text = str(value)
-            require(len(text) <= 256 and "[[" not in text and "]]" not in text
-                    and not self.transport.engine.detect(text, policy_version=self.session.epoch),
-                    "unsafe_schema_literal")
+            require(len(text) <= 256 and "[[" not in text and "]]" not in text, "unsafe_schema_literal")
+            self.screened_literal(text)
         return value
 
     def schema(self, value, location, *, depth=0):
@@ -342,7 +341,7 @@ class RequestPlan:
 
         def properties(mapping, suffix):
             require(type(mapping) is dict, "invalid_schema_properties")
-            return {identifier(k): subschema(v, f"{suffix}.{i}") for i, (k, v) in enumerate(mapping.items())}
+            return {self.identifier(k): subschema(v, f"{suffix}.{i}") for i, (k, v) in enumerate(mapping.items())}
 
         def alternatives(values, suffix):
             require(type(values) is list, "invalid_schema_alternatives")
@@ -351,7 +350,7 @@ class RequestPlan:
         def reference(value):
             match = SCHEMA_REF.fullmatch(value) if type(value) is str else None
             require(match, "invalid_schema_reference")
-            identifier(match[1])
+            self.identifier(match[1])
             return value
 
         def bound(value):
@@ -369,7 +368,7 @@ class RequestPlan:
             "$defs": lambda v: properties(v, "defs"),
             "definitions": lambda v: properties(v, "definitions"),
             "$ref": reference,
-            "required": lambda v: items(v, identifier),
+            "required": lambda v: items(v, self.identifier),
             "enum": lambda v: items(v, self.schema_literal),
             "const": self.schema_literal,
             "default": self.schema_literal,
@@ -386,7 +385,7 @@ class RequestPlan:
 
     def tool(self, tool, location, *, allow_namespace=False):
         require(type(tool) is dict, "invalid_tool")
-        fields = {"name": identifier, "description": lambda v: self.text(v, f"{location}.description")}
+        fields = {"name": self.identifier, "description": lambda v: self.text(v, f"{location}.description")}
         if self.protocol == MESSAGES:
             fields.update(type=enum("custom"), input_schema=lambda v: self.schema(v, f"{location}.schema"),
                           cache_control=cache_control, strict=boolean)
@@ -412,7 +411,7 @@ class RequestPlan:
     def output_format(self, value, *, responses):
         fields = {"type": enum("json_schema"), "schema": lambda v: self.schema(v, "output.schema")}
         if responses:
-            fields.update(type=enum("text", "json_object", "json_schema"), name=identifier, strict=boolean,
+            fields.update(type=enum("text", "json_object", "json_schema"), name=self.identifier, strict=boolean,
                           description=lambda v: self.text(v, "output.description"))
         fmt = object_fields(value, fields, {"type"})
         if fmt["type"] == "json_schema":
@@ -422,6 +421,8 @@ class RequestPlan:
         return fmt
 
     def control(self, name, value):
+        if name in IDENTIFIER_CONTROLS:
+            return self.identifier(value)
         if name in CONTROL_VALIDATORS:
             return CONTROL_VALIDATORS[name](value)
         if name in ("metadata", "client_metadata"):
@@ -431,7 +432,7 @@ class RequestPlan:
         if name == "tools":
             return self.tools(value)
         if name == "tool_choice":
-            return tool_choice(value, self.protocol)
+            return tool_choice(value, self.protocol, self.identifier)
         if name == "text":
             return object_fields(value, {
                 "verbosity": enum("low", "medium", "high"),
@@ -471,13 +472,13 @@ class RequestPlan:
             if kind == "tool_use":
                 shape(value, {"type", "id", "name", "input", "cache_control"}, {"id", "name", "input"})
                 require(assistant and isinstance(value["input"], dict), "invalid_tool_use")
-                identifier(value["id"])
-                identifier(value["name"])
+                self.identifier(value["id"])
+                self.identifier(value["name"])
                 return dict(value, input=self.data(value["input"], location))
             if kind == "tool_result":
                 shape(value, {"type", "tool_use_id", "content", "is_error", "cache_control"}, {"tool_use_id"})
                 require(not assistant, "tool_result_role")
-                identifier(value["tool_use_id"])
+                self.identifier(value["tool_use_id"])
                 if "is_error" in value:
                     boolean(value["is_error"])
                 return (dict(value, content=self.content(value["content"], location))
@@ -512,7 +513,8 @@ class RequestPlan:
 
     def response_fields(self, value, *names):
         validators = {
-            "id": identifier, "call_id": identifier, "name": identifier, "namespace": identifier,
+            "id": self.identifier, "call_id": self.identifier, "name": self.identifier,
+            "namespace": self.identifier,
             "status": enum("in_progress", "completed", "incomplete"),
             "phase": enum("commentary", "final_answer"),
         }

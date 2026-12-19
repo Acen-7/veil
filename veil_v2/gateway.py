@@ -15,20 +15,26 @@ from time import monotonic
 from urllib.parse import urlsplit
 
 from .authority import COMMITTED_SENT, RELEASED, UNCERTAIN_COUNTED, Rejected, SinkRejected, TOKEN, require
-from .config import LOOPBACK
-from .engine import DIRECT_IDS, DetectionError, DetectorBusy, rules
+from .config import CREDENTIAL, LOOPBACK, validate_client_tokens
+from .engine import DetectionError, DetectorBusy
 from .transport import MAX_BODY, MESSAGES, RESPONSES, Transport, endpoint, wire
 
 OFFICIAL = {"api.anthropic.com": MESSAGES, "api.openai.com": RESPONSES}
-BETA_HEADER = re.compile(r"[a-z0-9][a-z0-9_-]*(?:,[a-z0-9][a-z0-9_-]*)*")
-PASS_HEADERS = {
-    "anthropic-version": re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}"),
-    "anthropic-beta": BETA_HEADER,
-    "openai-beta": BETA_HEADER,
+ANTHROPIC_VERSION = "2023-06-01"
+BETA_HEADERS = {
+    "anthropic-beta": frozenset({
+        "claude-code-20250219", "interleaved-thinking-2025-05-14", "context-management-2025-06-27",
+        "thinking-token-count-2026-05-13", "effort-2025-11-24", "prompt-caching-2024-07-31",
+        "extended-cache-ttl-2025-04-11", "fine-grained-tool-streaming-2025-05-14",
+        "token-efficient-tools-2025-02-19", "max-tokens-3-5-sonnet-2024-07-15", "pdfs-2024-09-25",
+        "output-128k-2025-02-19", "computer-use-2025-01-24", "mcp-client-2025-04-04", "files-api-2025-04-14",
+        "structured-outputs-2025-11-13", "compact-2026-01-12",
+    }),
+    "openai-beta": frozenset({"responses=v1", "assistants=v2"}),
 }
-CREDENTIAL = re.compile(r"[!-~]+")
 BEARER = re.compile(r"Bearer ([!-~]+)", re.IGNORECASE | re.ASCII)
 CONTROL_FILE = "control.token"
+CLIENT_FILE = "client.token"
 CLIENT_TIMEOUT = 15
 UPSTREAM_TIMEOUT = 20
 
@@ -72,23 +78,23 @@ class Upstream:
 
     def headers(self, request_headers, protocol):
         headers = {"Content-Type": "application/json", "Accept-Encoding": "identity", "Connection": "close"}
-        for name, pattern in PASS_HEADERS.items():
+        versions = request_headers.get_all("anthropic-version", [])
+        require(versions in ([], [ANTHROPIC_VERSION]), "invalid_api_header")
+        if versions or protocol == MESSAGES:
+            headers["anthropic-version"] = ANTHROPIC_VERSION
+        for name, allowed in BETA_HEADERS.items():
             values = request_headers.get_all(name, [])
-            require(len(values) <= 1 and all(len(v) <= 512 and pattern.fullmatch(v) for v in values),
-                    "invalid_api_header")
+            require(len(values) <= 1, "invalid_api_header")
             if values:
-                value = values[0]
-                if pattern is BETA_HEADER:
-                    require(not any(span.label in DIRECT_IDS for slug in value.split(",") for span in rules(slug)),
-                            "invalid_api_header")
-                headers[name] = value
+                require(len(values[0]) <= 512, "invalid_api_header")
+                tokens = [token.strip(" \t") for token in values[0].split(",")]
+                require(all(token in allowed for token in tokens), "invalid_api_header")
+                headers[name] = ",".join(tokens)
         if self.key:
             if protocol == MESSAGES:
                 headers["x-api-key"] = self.key
             else:
                 headers["Authorization"] = "Bearer " + self.key
-        if protocol == MESSAGES:
-            headers.setdefault("anthropic-version", "2023-06-01")
         return headers
 
     def send(self, ledger, decision, recipient, path, payload, headers, *, on_allow=None, on_uncertain=None):
@@ -138,19 +144,23 @@ class Gateway(ThreadingHTTPServer):
     daemon_threads = False
 
     def __init__(self, address, upstream, engine, ledger, *, protocol="auto", workers=8,
-                 vault=None, audit=None, control_token=None, config=None):
+                 vault=None, audit=None, control_token=None, config=None, client_tokens=None):
         require(address[0] in LOOPBACK, "gateway_must_bind_loopback")
         require(protocol in ("auto", "openai", "anthropic"), "unknown_protocol")
         host = "127.0.0.1" if address[0] == "localhost" else address[0]
         if host == "::1":
             self.address_family = socket.AF_INET6
+        if client_tokens is None and config is not None:
+            client_tokens = config.client_tokens
+        tokens = validate_client_tokens(client_tokens)
+        self._client_key = secrets.token_bytes(32)
+        self.authorized_clients = frozenset(self._fingerprint(token) for token in tokens)
         self.upstream = upstream
         self.transport = Transport(engine, ledger, vault=vault)
         self.mode = protocol
         self.config = config
         self.audit = audit
         self.control_token = control_token
-        self._client_key = secrets.token_bytes(32)
         self.started = monotonic()
         self.pending_signal = False
         self.workers = BoundedSemaphore(workers)
@@ -188,8 +198,16 @@ class Gateway(ThreadingHTTPServer):
                 "engine": self.transport.engine.stats(), "prefix_cache": {"sessions": sessions, "entries": prefixes},
                 "audit": self.audit.summarize() if self.audit is not None else {}}
 
-    def client_id(self, credential):
+    def _fingerprint(self, credential):
         return hmac.digest(self._client_key, credential.encode("ascii"), "sha256").hex()
+
+    def client_id(self, credential):
+        fingerprint = self._fingerprint(credential)
+        authorized = False
+        for expected in self.authorized_clients:
+            authorized |= hmac.compare_digest(fingerprint, expected)
+        require(authorized, "client_auth_required")
+        return fingerprint
 
     @contextmanager
     def session_turn(self, client_id, session, recipient):
@@ -277,6 +295,15 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             protocol = endpoint(path, self.server.mode)
+        except Rejected:
+            self.reject(403, "endpoint_forbidden")
+            return
+        try:
+            client_id = self.server.client_id(self.client_credential())
+        except Rejected:
+            self.reject(401, "client_auth_required")
+            return
+        try:
             recipient = self.server.upstream.recipient(protocol)
         except Rejected:
             self.reject(403, "endpoint_forbidden")
@@ -284,11 +311,6 @@ class Handler(BaseHTTPRequestHandler):
         self.audit_fields.update(protocol=protocol, recipient={
             "api.anthropic.com": "anthropic", "api.openai.com": "openai",
         }.get(self.server.upstream.host, "loopback"))
-        try:
-            client_id = self.server.client_id(self.client_credential())
-        except Rejected:
-            self.reject(401, "client_auth_required")
-            return
         if not self.server.workers.acquire(blocking=False):
             self.reject(429, "gateway_busy")
             return

@@ -25,7 +25,7 @@ from veil_v2.authority import (
     COMMITTED_SENT, PENDING_RESERVED, RELEASED, UNCERTAIN_COUNTED, Attribute, Choice,
     DisclosurePolicy, Ledger, Rejected, Scope, Sink, SinkGate, Vault, attribute,
 )
-from veil_v2.engine import DIRECT_IDS, SURNAME, DetectionError, DetectorBusy, Engine, Span, default_model_dir
+from veil_v2.engine import DIRECT_IDS, SURNAME, DetectionError, DetectorBusy, Engine, Span, default_model_dir, rules
 from veil_v2.fence import profile
 from veil_v2.gateway import Gateway, Upstream
 from veil_v2.transport import MESSAGES, RESPONSES, ResponseView, SSE, wire
@@ -39,6 +39,7 @@ PHONE = "13000000000"
 EMAIL = "gate2@veil.invalid"
 SECRET = "sk-synth-fixture-only-000"
 CLIENT_KEY = "fixture-client-a"
+OTHER_CLIENT_KEY = "fixture-client-b"
 SECRETS = (NAME, ORG, ID, PHONE, EMAIL, SECRET)
 PROMPT = f"合成资料。请联系{NAME}，身份证号：{ID}，电话：{PHONE}，邮箱：{EMAIL}，单位：{ORG}，密钥：{SECRET}。"
 PLACEHOLDER = re.compile(r"\[\[[A-Z_]+_[0-9]{3,}\]\]")
@@ -223,8 +224,9 @@ def loopback(engine, *, policy=None):
                 cloud.captured = Event()
                 cloud.observed_states = []
                 cloud.ledger = ledger
-                upstream = Upstream(f"http://127.0.0.1:{cloud.server_port}")
-                with running(Gateway(("127.0.0.1", 0), upstream, engine, ledger)) as gateway:
+                upstream = Upstream(f"http://127.0.0.1:{cloud.server_port}", api_key="fixture-upstream-only")
+                with running(Gateway(("127.0.0.1", 0), upstream, engine, ledger,
+                                     client_tokens={CLIENT_KEY, OTHER_CLIENT_KEY})) as gateway:
                     yield gateway, cloud, ledger, Path(scratch)
         finally:
             ledger.close()
@@ -545,25 +547,74 @@ class Gate2(unittest.TestCase):
                         sample = request_for(path, "fixture") | fields
                         self.assertEqual(post(gateway.server_port, path, sample)[0], 400)
             for header, value in (("anthropic-version", "2023-06-01," + EMAIL), ("anthropic-version", "2023-06-1"),
+                                  ("anthropic-version", "2023-06-02"),
                                   ("anthropic-beta", EMAIL), ("openai-beta", "feature, beta"), ("openai-beta", f"feature,{PHONE}"),
-                                  ("openai-beta", "x" * 513), ("openai-beta", "feature=on")):
+                                  ("anthropic-beta", "claude-code-20250219,unknown-feature-2025-01-01"),
+                                  ("openai-beta", "x" * 513), ("openai-beta", "responses=v1,feature=on")):
                 with self.subTest(header=header, value=value):
                     self.assertEqual(post(gateway.server_port, MESSAGES, request_for(MESSAGES, "fixture"),
                                           extra_headers={header: value})[0], 400)
             self.assertEqual((cloud.captures, ledger.entries()), ([], []))
-            valid = {"anthropic-version": "2023-06-01", "anthropic-beta": "one,two_2", "openai-beta": "one-2"}
+            valid = {"anthropic-version": "2023-06-01",
+                     "anthropic-beta": "claude-code-20250219,interleaved-thinking-2025-05-14",
+                     "openai-beta": "responses=v1,assistants=v2"}
             self.assertEqual(post(gateway.server_port, MESSAGES, request_for(MESSAGES, "fixture"),
                                   extra_headers=valid)[0], 200)
             for name, value in valid.items():
                 self.assertIn(f"{name}: {value}".encode(), cloud.captures[0][1])
 
+    def test_detector_flags_caller_defined_identifiers_even_with_valid_syntax(self):
+        marker = "SyntheticPerson"
+        literal = f"fixture-{marker}"
+
+        def fixture_ner(text):
+            return [Span(*match.span(), "PERSON") for match in re.finditer(marker, text)]
+
+        engine = Engine(ner=fixture_ner, enable_has_fallback=False)
+        self.assertFalse(rules(literal))
+        self.assertTrue(engine.detect(literal))
+        controls = {
+            "metadata key": {"metadata": {literal: "safe"}},
+            "client metadata key": {"client_metadata": {literal: "safe"}},
+            "cache key": {"prompt_cache_key": literal},
+            "tool name": {"tools": [{"type": "function", "name": literal, "parameters": {}}]},
+            "schema property": {"tools": [{"type": "function", "name": "lookup", "parameters": {
+                "properties": {literal: {"type": "string"}},
+            }}]},
+            "schema required field": {"tools": [{"type": "function", "name": "lookup", "parameters": {
+                "required": [literal],
+            }}]},
+            "schema enum": {"tools": [{"type": "function", "name": "lookup", "parameters": {
+                "enum": [literal],
+            }}]},
+            "schema reference": {"tools": [{"type": "function", "name": "lookup", "parameters": {
+                "$ref": f"#/$defs/{literal}",
+            }}]},
+            "function namespace": {"input": [{"type": "function_call", "call_id": "call_fixture",
+                                              "name": "lookup", "namespace": literal, "arguments": "{}"}]},
+        }
+        with loopback(engine) as (gateway, cloud, ledger, _):
+            for field, overrides in controls.items():
+                with self.subTest(field=field):
+                    request = request_for(RESPONSES, "fixture") | overrides
+                    with self.assertRaisesRegex(Rejected, "^sensitive_identifier_rejected$"):
+                        gateway.transport.prepare(RESPONSES, wire(request), "direct-test", "fixture",
+                                                  client_id=gateway.client_id(CLIENT_KEY))
+                    self.assertEqual(post(gateway.server_port, RESPONSES, request)[0], 400)
+            self.assertEqual((cloud.captures, ledger.entries()), ([], []))
+
     def test_proxy_requires_client_credentials(self):
         with loopback(self.engine) as (gateway, cloud, ledger, _):
             for path in (MESSAGES, RESPONSES):
                 for auth in ({}, {"x-api-key": ""}, {"Authorization": "Basic Zml4dHVyZQ=="},
+                             {"x-api-key": "sk-unauthorized-random"}, {"Authorization": "Bearer unknown"},
+                             {"X-Veil-Client-Token": "unknown"},
                              {"X-Veil-Client-Token": "invalid token"}, {"x-api-key": CLIENT_KEY,
                                                                       "Authorization": "Bearer different"}):
-                    status, error = post(gateway.server_port, path, request_for(path), auth=auth)
+                    with patch.object(gateway.upstream, "recipient") as recipient, patch.object(self.engine, "detect") as detect:
+                        status, error = post(gateway.server_port, path, request_for(path), auth=auth)
+                    recipient.assert_not_called()
+                    detect.assert_not_called()
                     self.assertEqual(status, 401)
                     self.assertNotIn(CLIENT_KEY.encode(), error)
             self.assertEqual((cloud.captures, ledger.entries(), gateway.transport.sessions), ([], [], {}))
@@ -571,7 +622,7 @@ class Gate2(unittest.TestCase):
     def test_client_credentials_isolate_default_and_named_sessions(self):
         with loopback(self.engine) as (gateway, cloud, _, _):
             port = gateway.server_port
-            other = {"Authorization": "Bearer fixture-client-b"}
+            other = {"Authorization": f"Bearer {OTHER_CLIENT_KEY}"}
             as_owner = {"X-Veil-Client-Token": CLIENT_KEY}
             for session in (None, "shared-case"):
                 cloud.forced_text = None
@@ -600,7 +651,7 @@ class Gate2(unittest.TestCase):
                 case = session or "default"
                 recipient = gateway.upstream.recipient(RESPONSES)
                 owner_state = gateway.transport.sessions[(gateway.client_id(CLIENT_KEY), case, recipient)]
-                other_state = gateway.transport.sessions[(gateway.client_id("fixture-client-b"), case, recipient)]
+                other_state = gateway.transport.sessions[(gateway.client_id(OTHER_CLIENT_KEY), case, recipient)]
                 self.assertIn(alias, owner_state.aliases)
                 self.assertNotIn(alias, other_state.aliases)
                 self.assertNotEqual(owner_state.vault_case, other_state.vault_case)
@@ -811,12 +862,12 @@ class Gate2(unittest.TestCase):
             env = {"PATH": os.environ["PATH"], "NO_PROXY": "127.0.0.1,localhost", "LANG": "en_US.UTF-8",
                    "TMPDIR": str(scratch / "tmp"), "CLAUDE_CONFIG_DIR": str(scratch / "claude"),
                    "CODEX_HOME": str(scratch / "codex"),
-                   "VEIL_FIXTURE_KEY": "fixture-loopback-only", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"}
+                   "VEIL_FIXTURE_KEY": OTHER_CLIENT_KEY, "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"}
             (scratch / "tmp").mkdir()
             (scratch / "claude").mkdir()
             (scratch / "codex").mkdir()
             settings = json.dumps({"env": {"ANTHROPIC_BASE_URL": address,
-                                           "ANTHROPIC_API_KEY": "fixture-loopback-only"}})
+                                           "ANTHROPIC_API_KEY": CLIENT_KEY}})
             cases = [
                 ("Claude Code", [claude, "--bare", "--setting-sources", "", "--settings", settings, "-p",
                                  "--model", "claude-sonnet-4-6", "--output-format", "text"]),
@@ -827,6 +878,8 @@ class Gate2(unittest.TestCase):
                                "-c", 'model_providers.veil_fixture.wire_api="responses"',
                                "-c", 'model_providers.veil_fixture.env_key="VEIL_FIXTURE_KEY"',
                                "-c", "approval_policy='never'", "-c", "features.hooks=false",
+                               # The live detector flags the optional spawn_agent tool name.
+                               "-c", "features.multi_agent=false",
                                "-c", "mcp_servers={}"]),
             ]
             for label, command in cases:

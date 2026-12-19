@@ -1,15 +1,24 @@
 """Typed gateway settings with JSON, environment and explicit overrides."""
 
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields
 import json
 import os
 from pathlib import Path
+import re
 import sys
 from urllib.parse import urlsplit
 
 from .engine import MODEL_DIR
 
 LOOPBACK = {"127.0.0.1", "localhost", "::1"}
+CREDENTIAL = re.compile(r"[!-~]+")
+
+
+def validate_client_tokens(values):
+    if (not isinstance(values, (tuple, list, set, frozenset)) or not values
+            or any(type(value) is not str or CREDENTIAL.fullmatch(value) is None for value in values)):
+        raise ValueError("invalid client tokens")
+    return frozenset(values)
 
 
 def listen_address(value):
@@ -36,6 +45,7 @@ class GatewayConfig:
     ledger: Path | None = None
     no_ner: bool = False
     no_has: bool = False
+    client_tokens: frozenset[str] | None = field(default=None, repr=False)
 
     def __post_init__(self):
         if type(self.listen_host) is not str or self.listen_host not in LOOPBACK:
@@ -55,6 +65,8 @@ class GatewayConfig:
             raise ValueError("invalid key environment name")
         if type(self.no_ner) is not bool or type(self.no_has) is not bool:
             raise ValueError("invalid detector flags")
+        if self.client_tokens is not None:
+            object.__setattr__(self, "client_tokens", validate_client_tokens(self.client_tokens))
         for name in ("vault_dir", "model_dir", "ledger"):
             value = getattr(self, name)
             if value is not None or name != "ledger":
@@ -74,7 +86,7 @@ class GatewayConfig:
         if "VEIL_LISTEN" in env:
             settings["listen_host"], settings["listen_port"] = listen_address(env["VEIL_LISTEN"])
         for name in names:
-            variable = "VEIL_" + name.upper()
+            variable = "VEIL_V2_CLIENT_TOKENS" if name == "client_tokens" else "VEIL_" + name.upper()
             if variable in env:
                 value = env[variable]
                 if name in {"listen_port", "max_concurrency"}:
@@ -85,6 +97,8 @@ class GatewayConfig:
                     if value not in {"0", "1"}:
                         raise ValueError("invalid detector flag")
                     value = value == "1"
+                elif name == "client_tokens":
+                    value = value.split(",")
                 settings[name] = value
         listen = overrides.pop("listen", None)
         if listen is not None:

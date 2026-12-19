@@ -4,13 +4,15 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
+import sqlite3
 import stat
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
 from veil_v2 import AuditLog, EncryptedVault, VaultIntegrityError
-from veil_v2.authority import Rejected, Scope
+from veil_v2.authority import Ledger, Rejected, Scope
+from veil_v2.private_files import PrivateDir
 from veil_v2.vault import DB_FILE, KEY_FILE
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -142,7 +144,7 @@ class VaultTests(unittest.TestCase):
             if created:
                 path.touch()
             path.chmod(0o644)
-            with self.subTest(name=name), patch("veil_v2.vault.sqlite3.connect") as connect:
+            with self.subTest(name=name), patch("veil_v2.private_files.sqlite3.connect") as connect:
                 with self.assertRaises(PermissionError):
                     self.open_vault()
                 connect.assert_not_called()
@@ -158,11 +160,140 @@ class VaultTests(unittest.TestCase):
         self.directory.rename(original)
         self.directory.mkdir(mode=0o700)
         self.assertEqual(os.fstat(self.vault.dir_fd).st_ino, original.stat().st_ino)
-        with patch("veil_v2.vault.sqlite3.connect") as connect:
+        with patch("veil_v2.private_files.sqlite3.connect") as connect:
             with self.assertRaises(PermissionError):
                 self.vault.resolve(self.scope, token)
             connect.assert_not_called()
         self.assertEqual(list(self.directory.iterdir()), [])
+
+
+class PinnedSQLiteTests(unittest.TestCase):
+    def setUp(self):
+        self.scratch = Path(self.enterContext(TemporaryDirectory(dir=ROOT)))
+
+    def test_ledger_and_vault_share_a_pinned_directory_with_one_connection_each(self):
+        scope = Scope("fixture-case", "fixture-recipient", "fixture-record")
+        with (
+            PrivateDir(self.scratch / "shared") as directory,
+            patch("veil_v2.private_files.sqlite3.connect", wraps=sqlite3.connect) as connect,
+            Ledger(directory.path / "ledger.sqlite3", private_dir=directory) as ledger,
+            EncryptedVault(directory) as vault,
+        ):
+            self.assertIs(ledger.private_dir, directory)
+            self.assertIs(vault.private_dir, directory)
+            self.assertEqual(ledger.epoch(), 1)
+            self.assertEqual(ledger.revoke(), 2)
+            self.assertEqual(ledger.entries(), [])
+            token = vault.issue(scope, "EMAIL", VALUE)
+            self.assertEqual(vault.resolve(scope, token), VALUE)
+            self.assertEqual(connect.call_count, 2)
+            for database in (ledger.path, vault.path):
+                for suffix in ("", "-wal", "-shm"):
+                    info = database.with_name(database.name + suffix).lstat()
+                    self.assertTrue(stat.S_ISREG(info.st_mode))
+                    self.assertEqual(info.st_uid, os.getuid())
+                    self.assertEqual(stat.S_IMODE(info.st_mode), 0o600)
+            with self.assertRaises(BlockingIOError):
+                Ledger(ledger.path)
+        for read in (ledger.epoch, vault.stats):
+            with self.assertRaises(ValueError):
+                read()
+
+    def test_ledger_rejects_unsafe_ancestors_and_storage_before_connect(self):
+        target = self.scratch / "target"
+        target.write_bytes(b"fixture")
+        target.chmod(0o600)
+        untrusted = self.scratch / "untrusted"
+        untrusted.mkdir(mode=0o700)
+        untrusted.chmod(0o777)
+        with self.assertRaises(PermissionError):
+            Ledger(untrusted / "private" / "ledger.sqlite3")
+        untrusted.chmod(0o1777)
+        with Ledger(untrusted / "private" / "ledger.sqlite3") as ledger:
+            self.assertEqual(ledger.epoch(), 1)
+        link = self.scratch / "link"
+        link.symlink_to(untrusted, target_is_directory=True)
+        with self.assertRaises(OSError):
+            Ledger(link / "private" / "ledger.sqlite3")
+        for index, suffix in enumerate(("", ".owner", "-wal", "-shm", "-journal")):
+            with self.subTest(suffix=suffix):
+                database = self.scratch / f"db-{index}"
+                path = database.with_name(database.name + suffix)
+                path.symlink_to(target)
+                with patch("veil_v2.private_files.sqlite3.connect") as connect:
+                    with self.assertRaises(OSError):
+                        Ledger(database)
+                    path.unlink()
+                    path.touch(mode=0o644)
+                    path.chmod(0o644)
+                    with self.assertRaises(PermissionError):
+                        Ledger(database)
+                    connect.assert_not_called()
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o644)
+                path.unlink()
+        self.assertEqual(target.read_bytes(), b"fixture")
+
+    def test_both_connections_reject_inode_replacements_and_rollback(self):
+        with (
+            PrivateDir(self.scratch / "shared") as directory,
+            Ledger(directory.path / "ledger.sqlite3", private_dir=directory) as ledger,
+            EncryptedVault(directory) as vault,
+        ):
+            for storage, transaction, update, read, expected in (
+                (ledger, ledger.transaction, "UPDATE policy SET epoch=7", ledger.epoch, 1),
+                (vault, lambda: vault._connection(write=True), "INSERT INTO vault_policy VALUES (1, 7)",
+                 vault.stats, {"active": 0, "expired": 0, "cases": 0}),
+            ):
+                with self.subTest(database=storage.path.name):
+                    for suffix in ("", "-wal", "-shm"):
+                        path = storage.path.with_name(storage.path.name + suffix)
+                        original = path.with_name(path.name + ".original")
+                        path.rename(original)
+                        path.write_bytes(b"fixture")
+                        path.chmod(0o600)
+                        try:
+                            with self.assertRaises(PermissionError):
+                                read()
+                            self.assertEqual(path.read_bytes(), b"fixture")
+                        finally:
+                            original.replace(path)
+
+                    original = storage.path.with_suffix(".original")
+                    try:
+                        with self.assertRaises(PermissionError), transaction() as db:
+                            db.execute(update)
+                            storage.path.rename(original)
+                            storage.path.touch(mode=0o600)
+                    finally:
+                        if original.exists():
+                            original.replace(storage.path)
+                    self.assertEqual(read(), expected)
+            with vault._connection() as db:
+                self.assertIsNone(db.execute("SELECT epoch FROM vault_policy").fetchone())
+
+    def test_both_connections_reject_replaced_directory(self):
+        directory = self.scratch / "shared"
+        with (
+            PrivateDir(directory) as pinned,
+            Ledger(directory / "ledger.sqlite3", private_dir=pinned) as ledger,
+            EncryptedVault(pinned) as vault,
+        ):
+            directory.rename(directory.with_name("original"))
+            directory.mkdir(mode=0o700)
+            for read in (ledger.epoch, vault.stats):
+                with self.assertRaises(PermissionError):
+                    read()
+        self.assertEqual(list(directory.iterdir()), [])
+
+    def test_storage_checks_precede_wal_cleanup_on_close(self):
+        with Ledger(self.scratch / "db") as ledger:
+            if not hasattr(sqlite3.Connection, "setconfig"):
+                return
+            sidecar = self.scratch / "db-wal"
+            sidecar.rename(self.scratch / "db-wal.original")
+            sidecar.write_bytes(b"fixture")
+            sidecar.chmod(0o600)
+        self.assertEqual(sidecar.read_bytes(), b"fixture")
 
 
 class AuditTests(unittest.TestCase):

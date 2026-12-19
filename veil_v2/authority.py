@@ -11,10 +11,10 @@ import json
 from pathlib import Path, PurePosixPath
 import re
 import secrets
-import sqlite3
 from threading import RLock
 
 from .engine import CITY, DIRECT_IDS, DISTRICT
+from .private_files import PrivateSQLite
 
 PENDING_RESERVED = "PENDING_RESERVED"
 COMMITTED_SENT = "COMMITTED_SENT"
@@ -324,23 +324,16 @@ class Decision:
 class Ledger:
     """Use one ledger owner per DB. Restart recovery conservatively counts orphans."""
 
-    def __init__(self, path, policy=None):
-        import fcntl
-
-        self.path = Path(path)
+    def __init__(self, path, policy=None, *, private_dir=None):
+        path = Path(path)
         self.key = secrets.token_bytes(32)
         self.policy = policy if policy is not None else DisclosurePolicy()
         self.epoch_lock = RLock()
-        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        lock_path = self.path.with_name(self.path.name + ".owner")
-        lock_path.touch(mode=0o600, exist_ok=True)
-        self.owner = lock_path.open("rb")
+        self.storage = PrivateSQLite(path, path.name + ".owner", private_dir=private_dir, exclusive=True)
+        self.path = self.storage.path
+        self.private_dir = self.storage.private_dir
         try:
-            fcntl.flock(self.owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            self.path.touch(mode=0o600, exist_ok=True)
-            db = self.connect()
-            try:
-                require(db.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal", "wal_required")
+            with self.storage.transaction() as db:
                 db.executescript("""
                     CREATE TABLE IF NOT EXISTS policy (singleton INTEGER PRIMARY KEY, epoch INTEGER NOT NULL);
                     INSERT OR IGNORE INTO policy VALUES (1, 1);
@@ -351,36 +344,25 @@ class Ledger:
                     CREATE INDEX IF NOT EXISTS recipient_history ON reservations(case_id, recipient, state);
                 """)
                 db.execute("UPDATE reservations SET state=? WHERE state=?", (UNCERTAIN_COUNTED, PENDING_RESERVED))
-            finally:
-                db.close()
         except BaseException:
-            self.owner.close()
+            self.close()
             raise
 
     def close(self):
-        self.owner.close()
+        self.storage.close()
 
-    def connect(self):
-        db = sqlite3.connect(self.path, timeout=10, isolation_level=None)
-        db.execute("PRAGMA synchronous=FULL")
-        return db
+    def __enter__(self):
+        return self
 
-    @contextmanager
+    def __exit__(self, *_):
+        self.close()
+
     def transaction(self):
-        db = self.connect()
-        try:
-            db.execute("BEGIN IMMEDIATE")
-            yield db
-            db.execute("COMMIT")
-        finally:
-            db.close()
+        return self.storage.transaction(write=True)
 
     def epoch(self):
-        db = self.connect()
-        try:
+        with self.storage.transaction() as db:
             return db.execute("SELECT epoch FROM policy WHERE singleton=1").fetchone()[0]
-        finally:
-            db.close()
 
     def revoke(self):
         with self.epoch_lock, self.transaction() as db:
@@ -442,8 +424,5 @@ class Ledger:
             require(row.rowcount == 1, "send_state_mismatch")
 
     def entries(self):
-        db = self.connect()
-        try:
+        with self.storage.transaction() as db:
             return db.execute("SELECT request, state, atoms FROM reservations ORDER BY rowid").fetchall()
-        finally:
-            db.close()
