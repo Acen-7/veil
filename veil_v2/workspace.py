@@ -20,20 +20,25 @@ import tempfile
 
 from .authority import Scope
 from .engine import DIRECT_IDS, rules
+from .media_worker import MEDIA_FORMATS, MediaWorker, MediaWorkerError
 from .private_files import PrivateDir, atomic_replace_at, open_at, private_directory, sync_directory
 from .vault import EncryptedVault
-from .workers import FORMATS, WorkerAdapter
+from .workers import FORMATS, WorkerAdapter, WorkerSecurityError
 
 
 TASK_ID = re.compile(r"[a-f0-9]{32}")
 RECIPIENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}")
 MIRROR_ID = re.compile(r"[a-f0-9]{16}")
 EXISTING_PLACEHOLDER = re.compile(r"(?:\[\[[A-Z][A-Z_]*_[0-9]{3,}\]\]|<<[A-Z][A-Z_]*_[0-9]{2,}>>)")
+V2_TOKEN_PATTERN = re.compile(r"\[\[[A-Z][A-Z_]*_[0-9]{3,}\]\]")
+V1_TOKEN_PATTERN = re.compile(r"<<[A-Z][A-Z_]*_[0-9]{2,}>>")
 # V2's protected workspace advertises V2_FORMATS for lossless round-trip
-# workflows and V2_READONLY_FORMATS (OFD) for read-only redacted mirror extraction.
+# workflows, V2_READONLY_FORMATS (OFD) for read-only text extraction, and
+# V2_MEDIA_FORMATS (PDF/images) for Seatbelt PDFKit+Vision OCR extraction.
 V2_FORMATS = frozenset(FORMATS - {".ofd"})
 V2_READONLY_FORMATS = frozenset({".ofd"})
-V2_MATERIALIZE_FORMATS = V2_FORMATS | V2_READONLY_FORMATS
+V2_MEDIA_FORMATS = MEDIA_FORMATS
+V2_MATERIALIZE_FORMATS = V2_FORMATS | V2_READONLY_FORMATS | V2_MEDIA_FORMATS
 
 
 class WorkspaceError(ValueError):
@@ -96,12 +101,13 @@ def _read_private_json(path):
 class ProtectedWorkspace:
     """Manage task-scoped redacted mirrors and safe local exports."""
 
-    def __init__(self, state_dir=None, *, worker=None, roots=(), audit=None, engine=None):
+    def __init__(self, state_dir=None, *, worker=None, media_worker=None, roots=(), audit=None, engine=None):
         configured = state_dir or os.environ.get("VEIL_V2_WORKSPACE_DIR")
         configured = Path(configured).expanduser() if configured else Path.home() / ".local/state/veil/v2"
         self.state_dir = private_directory(configured)
         self.workspace_dir = private_directory(self.state_dir / "workspaces")
         self.worker = worker or WorkerAdapter(self.state_dir / "worker-vault", audit=audit)
+        self.media_worker = media_worker or MediaWorker(self.state_dir / "media-worker")
         self.engine = engine
         self.vault = EncryptedVault(self.state_dir / "authority-vault")
         for stale in self.state_dir.glob(".veil-upload-*"):
@@ -305,6 +311,33 @@ class ProtectedWorkspace:
         task_dir = self._task_path(task_id)
         inbox = task_dir / "inbox"
         before = _digest(source)
+        if source.suffix.lower() in V2_MEDIA_FORMATS:
+            try:
+                redacted_md = self.media_worker.redact_to_markdown(
+                    source,
+                    lambda text: self.protect_text(task_id, text),
+                    engine=self.engine,
+                )
+            except (MediaWorkerError, WorkerSecurityError, WorkspaceError) as exc:
+                raise WorkspaceBlocked("media_redaction_failed") from exc
+            except Exception as exc:
+                raise WorkspaceBlocked("media_redaction_failed") from exc
+            after = _digest(source)
+            if before != after:
+                raise WorkspaceBlocked("source_changed")
+            mirror_id = sha256((before + data["case_id"]).encode()).hexdigest()[:16]
+            destination = inbox / (mirror_id + ".md")
+            tmp = inbox / f".media-{secrets.token_hex(6)}.md"
+            tmp.write_text(redacted_md, encoding="utf-8")
+            tmp.chmod(0o600)
+            os.replace(tmp, destination)
+            sync_directory(inbox)
+            item = {"relative_path": str(destination.relative_to(task_dir)), "suffix": ".md",
+                    "source_sha256": before, "created_at": _now(), "vault_restorable": True}
+            data["mirrors"] = [old for old in data.get("mirrors", []) if old.get("relative_path") != item["relative_path"]]
+            data["mirrors"].append(item)
+            _private_json(task_dir / "task.json", data)
+            return Mirror(data["task_id"], item["relative_path"], ".md", before)
         try:
             output = self.worker.redact(source, inbox, case=data["case_id"])
         except Exception as exc:
@@ -344,7 +377,7 @@ class ProtectedWorkspace:
         if type(content) is not bytes or not content or len(content) > 64 * 1024 * 1024:
             raise WorkspaceBlocked("upload_size_limit")
         suffix = Path(filename).suffix.lower()
-        if suffix not in V2_FORMATS:
+        if suffix not in (V2_FORMATS | V2_MEDIA_FORMATS):
             raise WorkspaceBlocked("format_not_supported")
         temporary_root = Path(tempfile.mkdtemp(prefix=".veil-upload-", dir=self.state_dir))
         source = temporary_root / ("upload" + suffix)
@@ -378,6 +411,9 @@ class ProtectedWorkspace:
     def export(self, task_id, mirror, output):
         data = self._load(task_id)
         source = self._mirror_path(data, mirror)
+        task_dir = self._task_path(task_id)
+        rel = str(source.relative_to(task_dir))
+        entry = next((item for item in data.get("mirrors", []) if item.get("relative_path") == rel), {})
         target = Path(output).expanduser().absolute()
         if target.exists() or target.is_symlink():
             raise WorkspaceBlocked("export_exists")
@@ -388,8 +424,24 @@ class ProtectedWorkspace:
             staging_root = self.state_dir / "restore-staging"
             staging_root.mkdir(mode=0o700, exist_ok=True)
             with tempfile.TemporaryDirectory(prefix="task-", dir=staging_root) as staging:
-                restored = self.worker.restore(source, Path(staging), case=data["case_id"])
-                os.replace(restored, target)
+                if entry.get("vault_restorable") and source.suffix.lower() in {".md", ".txt"}:
+                    text = source.read_text(encoding="utf-8")
+                    if V2_TOKEN_PATTERN.search(text):
+                        text = self.restore_display_text(task_id, text)
+                    if V1_TOKEN_PATTERN.search(text):
+                        staged_in = Path(staging) / ("input" + source.suffix.lower())
+                        staged_in.write_text(text, encoding="utf-8")
+                        staged_in.chmod(0o600)
+                        restored = self.worker.restore(staged_in, Path(staging), case=data["case_id"])
+                        os.replace(restored, target)
+                    else:
+                        staged_out = Path(staging) / ("restored" + source.suffix.lower())
+                        staged_out.write_text(text, encoding="utf-8")
+                        staged_out.chmod(0o600)
+                        os.replace(staged_out, target)
+                else:
+                    restored = self.worker.restore(source, Path(staging), case=data["case_id"])
+                    os.replace(restored, target)
                 target.chmod(0o600)
                 sync_directory(target.parent)
         except Exception as exc:

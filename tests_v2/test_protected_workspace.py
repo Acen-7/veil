@@ -86,14 +86,21 @@ class ProtectedWorkspaceTests(unittest.TestCase):
         mirror_path = self.workspace.state_dir / "workspaces" / task.task_id / mirror.relative_path
         self.assertNotIn("13000000000", mirror_path.read_text(encoding="utf-8"))
         self.assertFalse(list(self.workspace.state_dir.glob(".veil-upload-*")))
-        with self.assertRaisesRegex(WorkspaceBlocked, "format_not_supported"):
+        with self.assertRaisesRegex(WorkspaceBlocked, "media_redaction_failed"):
             self.workspace.materialize_bytes(task.task_id, "drop.pdf", b"synthetic")
+        with self.assertRaisesRegex(WorkspaceBlocked, "format_not_supported"):
+            self.workspace.materialize_bytes(task.task_id, "clip.mp4", b"synthetic")
 
-    def test_pdf_and_image_are_explicitly_blocked_until_verified_worker_exists(self):
+    def test_malformed_media_and_unsupported_binary_formats_fail_closed(self):
         task = self.workspace.create("chrome-upload")
         for suffix in (".pdf", ".png", ".jpg"):
+            source = self.raw / ("corrupt" + suffix)
+            source.write_bytes(b"synthetic-corrupt-media")
+            with self.subTest(suffix=suffix), self.assertRaisesRegex(WorkspaceBlocked, "media_redaction_failed"):
+                self.workspace.materialize(task.task_id, source)
+        for suffix in (".mp4", ".mov", ".zip", ".bin"):
             source = self.raw / ("unsupported" + suffix)
-            source.write_bytes(b"synthetic-media")
+            source.write_bytes(b"synthetic-binary")
             with self.subTest(suffix=suffix), self.assertRaisesRegex(WorkspaceBlocked, "format_not_supported"):
                 self.workspace.materialize(task.task_id, source)
 

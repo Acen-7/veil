@@ -33,6 +33,7 @@ import zipfile
 from .config import LOOPBACK
 from .engine import DetectionError, Engine, Span, rules
 from .gateway import CLIENT_FILE, CONTROL_FILE
+from .media_worker import MEDIA_FORMATS, MediaWorkerError, _render_markdown
 from .private_files import PrivateDir, atomic_replace_at, open_at, private_directory
 from .workspace import ProtectedWorkspace, V2_MATERIALIZE_FORMATS, WorkspaceError
 
@@ -489,8 +490,19 @@ class HookGuard:
         if self._is_private(resolved):
             return self._deny_tool("Veil denied direct read of private Veil vault/state directory.")
         in_strict_root = self._is_sensitive_root(resolved)
-        if not in_strict_root and not _file_contains_sensitive(resolved, self.engine):
-            return {}
+        if not in_strict_root:
+            if resolved.suffix.lower() == ".pdf" and resolved.is_file() and not resolved.is_symlink():
+                try:
+                    extracted = self.workspace.media_worker.extract(resolved)
+                    markdown = _render_markdown(extracted)
+                except MediaWorkerError:
+                    return self._deny_tool(
+                        "Veil blocked unreadable or encrypted PDF (media_extraction_failed)."
+                    )
+                if not _detect(markdown, self.engine):
+                    return {}
+            elif not _file_contains_sensitive(resolved, self.engine):
+                return {}
         mirror_abs, error = self._materialize_for_hook(
             payload, resolved, require_registered=in_strict_root
         )

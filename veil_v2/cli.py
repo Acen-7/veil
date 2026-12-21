@@ -254,6 +254,14 @@ def parser():
     client_token.add_argument("--vault-dir", type=Path, default=DEFAULT_DIR)
     hook = commands.add_parser("hook")
     hook.add_argument("--state-dir", type=Path)
+    media = commands.add_parser("media")
+    media_sub = media.add_subparsers(dest="media_operation", required=True)
+    media_redact = media_sub.add_parser("redact")
+    media_redact.add_argument("source", type=Path)
+    media_redact.add_argument("--output", type=Path, required=True)
+    media_redact.add_argument("--state-dir", type=Path)
+    media_redact.add_argument("--recipient", default="local-media")
+    media_redact.add_argument("--no-ner", action="store_true", default=False)
     return root
 
 
@@ -281,6 +289,33 @@ def run(args):
         return token[:-1]
     if args.cmd == "hook":
         return run_hook_stdin(args.state_dir)
+    if args.cmd == "media":
+        engine = None
+        if not args.no_ner:
+            try:
+                engine = Engine(use_ner=True, enable_has_fallback=False)
+            except DetectionError:
+                engine = None
+        manager = ProtectedWorkspace(args.state_dir, engine=engine)
+        try:
+            task = manager.create(args.recipient)
+            mirror = manager.materialize(task.task_id, args.source, require_registered=False)
+            target = args.output.expanduser().absolute()
+            if target.exists() or target.is_symlink():
+                raise ValueError("media output already exists")
+            target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            data = manager.read_mirror(task.task_id, mirror.relative_path)
+            target.write_bytes(data)
+            target.chmod(0o600)
+            return {
+                "task_id": task.task_id,
+                "mirror": mirror.relative_path,
+                "output": str(target),
+                "source_sha256": mirror.source_sha256,
+                "status": "PROTECTED",
+            }
+        finally:
+            manager.close()
     if args.cmd == "adapters":
         if args.operation == "serve":
             serve_adapter(args)
