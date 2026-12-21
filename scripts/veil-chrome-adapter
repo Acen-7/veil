@@ -1,0 +1,196 @@
+#!/usr/bin/env python3
+"""Start, stop, and inspect Veil's local loopback Chrome adapter service."""
+
+import argparse
+import http.client
+import json
+import os
+from pathlib import Path
+import secrets
+import signal
+import subprocess
+import sys
+import time
+
+
+DEFAULT_PORT = 8788
+DEFAULT_STATE = Path.home() / ".local/state/veil/v2"
+CONFIG_FILE = "chrome-adapter.json"
+PID_FILE = "chrome-adapter.pid"
+
+
+def repo_root():
+    return Path(__file__).resolve().parents[1]
+
+
+def ensure_state_dir(path):
+    target = Path(path).expanduser()
+    target.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(target, 0o700)
+    return target
+
+
+def health(port):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=1.0)
+    try:
+        conn.request("GET", "/healthz")
+        resp = conn.getresponse()
+        body = resp.read(4096)
+        if resp.status == 200:
+            return json.loads(body.decode("utf-8"))
+    except (OSError, http.client.HTTPException, ValueError):
+        return None
+    finally:
+        conn.close()
+    return None
+
+
+def load_or_create_config(state_dir, port):
+    cfg_path = state_dir / CONFIG_FILE
+    if cfg_path.is_file() and not cfg_path.is_symlink():
+        try:
+            data = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if (isinstance(data, dict)
+                    and isinstance(data.get("taskId"), str)
+                    and len(data["taskId"]) == 32
+                    and isinstance(data.get("token"), str)
+                    and len(data["token"]) >= 24):
+                data["adapterUrl"] = f"http://127.0.0.1:{port}"
+                return data
+        except (OSError, ValueError):
+            pass
+
+    veil_v2 = str(repo_root() / "scripts/veil-v2")
+    proc = subprocess.run(
+        [veil_v2, "workspace", "create", "--recipient", "chrome-upload", "--state-dir", str(state_dir)],
+        capture_output=True, text=True, timeout=15, check=True,
+    )
+    created = json.loads(proc.stdout)
+    data = {
+        "adapterUrl": f"http://127.0.0.1:{port}",
+        "taskId": created["task_id"],
+        "token": secrets.token_hex(24),
+    }
+    tmp = state_dir / f".{CONFIG_FILE}.{os.getpid()}.tmp"
+    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, cfg_path)
+    return data
+
+
+def read_pid(state_dir):
+    pid_path = state_dir / PID_FILE
+    try:
+        return int(pid_path.read_text(encoding="ascii").strip())
+    except (OSError, ValueError):
+        return None
+
+
+def is_alive(pid):
+    if not pid or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def cmd_start(state_dir, port):
+    cfg = load_or_create_config(state_dir, port)
+    live = health(port)
+    if live and live.get("ok"):
+        print(json.dumps({"running": True, "adapterUrl": cfg["adapterUrl"], "taskId": cfg["taskId"],
+                          "ner_enabled": bool(live.get("ner_enabled"))}))
+        return 0
+    veil_v2 = str(repo_root() / "scripts/veil-v2")
+    log_path = state_dir / "chrome-adapter.log"
+    env = dict(os.environ)
+    env["VEIL_ADAPTER_TOKEN"] = cfg["token"]
+    with log_path.open("ab") as log_file:
+        os.chmod(log_path, 0o600)
+        proc = subprocess.Popen(
+            [veil_v2, "adapters", "serve", "--listen", f"127.0.0.1:{port}", "--state-dir", str(state_dir)],
+            stdin=subprocess.DEVNULL,
+            stdout=log_file,
+            stderr=log_file,
+            env=env,
+            start_new_session=True,
+        )
+    pid_path = state_dir / PID_FILE
+    pid_path.write_text(f"{proc.pid}\n", encoding="ascii")
+    os.chmod(pid_path, 0o600)
+    deadline = time.monotonic() + 8.0
+    while time.monotonic() < deadline:
+        live = health(port)
+        if live and live.get("ok"):
+            print(json.dumps({"running": True, "pid": proc.pid, "adapterUrl": cfg["adapterUrl"],
+                              "taskId": cfg["taskId"], "ner_enabled": bool(live.get("ner_enabled"))}))
+            return 0
+        if proc.poll() is not None:
+            break
+        time.sleep(0.15)
+    print(json.dumps({"running": False, "error": "adapter_failed_to_start"}), file=sys.stderr)
+    return 1
+
+
+def cmd_stop(state_dir, port):
+    pid = read_pid(state_dir)
+    if pid and is_alive(pid):
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+        deadline = time.monotonic() + 4.0
+        while time.monotonic() < deadline and is_alive(pid):
+            time.sleep(0.1)
+    try:
+        (state_dir / PID_FILE).unlink()
+    except FileNotFoundError:
+        pass
+    print(json.dumps({"running": bool(health(port))}))
+    return 0
+
+
+def cmd_status(state_dir, port):
+    live = health(port)
+    cfg_path = state_dir / CONFIG_FILE
+    task_id = None
+    if cfg_path.is_file():
+        try:
+            task_id = json.loads(cfg_path.read_text(encoding="utf-8")).get("taskId")
+        except (OSError, ValueError):
+            pass
+    print(json.dumps({
+        "running": bool(live and live.get("ok")),
+        "ner_enabled": bool(live and live.get("ner_enabled")),
+        "adapterUrl": f"http://127.0.0.1:{port}",
+        "taskId": task_id,
+    }))
+    return 0
+
+
+def cmd_config(state_dir, port):
+    cfg = load_or_create_config(state_dir, port)
+    print(json.dumps(cfg))
+    return 0
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("action", choices=("start", "stop", "status", "config"))
+    p.add_argument("--state-dir", type=Path, default=DEFAULT_STATE)
+    p.add_argument("--port", type=int, default=DEFAULT_PORT)
+    args = p.parse_args()
+    state_dir = ensure_state_dir(args.state_dir)
+    if args.action == "start":
+        return cmd_start(state_dir, args.port)
+    if args.action == "stop":
+        return cmd_stop(state_dir, args.port)
+    if args.action == "status":
+        return cmd_status(state_dir, args.port)
+    return cmd_config(state_dir, args.port)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

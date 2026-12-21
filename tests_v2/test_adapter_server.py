@@ -24,6 +24,18 @@ class AdapterServerTests(unittest.TestCase):
             thread.start()
             try:
                 connection = HTTPConnection("127.0.0.1", server.server_port, timeout=3)
+                connection.request("GET", "/healthz", headers={
+                    "Origin": "chrome-extension://aaaaaaaaaaaaaaaa",
+                })
+                response = connection.getresponse()
+                health = __import__("json").loads(response.read())
+                self.assertEqual(response.status, 200)
+                self.assertTrue(health["ok"])
+                self.assertEqual(response.getheader("Access-Control-Allow-Origin"),
+                                 "chrome-extension://aaaaaaaaaaaaaaaa")
+                connection.close()
+
+                connection = HTTPConnection("127.0.0.1", server.server_port, timeout=3)
                 connection.request("POST", f"/v1/workspaces/{task.task_id}/upload", b"13000000000", {
                     "Content-Type": "application/octet-stream", "Content-Length": "11",
                     "X-Veil-Adapter-Token": "fixture-token", "X-Veil-Adapter": "chrome-upload",
@@ -33,7 +45,9 @@ class AdapterServerTests(unittest.TestCase):
                 body = response.read()
                 self.assertEqual(response.status, 200)
                 self.assertNotIn(b"13000000000", body)
-                mirror = __import__("json").loads(body)["mirror"]
+                parsed_upload = __import__("json").loads(body)
+                mirror = parsed_upload["mirror"]
+                self.assertEqual(parsed_upload["filename"], "drop.txt")
                 connection.close()
 
                 connection = HTTPConnection("127.0.0.1", server.server_port, timeout=3)
@@ -54,9 +68,22 @@ class AdapterServerTests(unittest.TestCase):
                                       "X-Veil-Adapter": "chrome-upload",
                                   })
                 response = connection.getresponse()
-                protected_text = response.read()
+                protected_text = __import__("json").loads(response.read())["text"]
                 self.assertEqual(response.status, 200)
-                self.assertNotIn(b"13000000000", protected_text)
+                self.assertNotIn("13000000000", protected_text)
+                connection.close()
+
+                connection = HTTPConnection("127.0.0.1", server.server_port, timeout=3)
+                connection.request("POST", f"/v1/workspaces/{task.task_id}/restore",
+                                  __import__("json").dumps({"text": protected_text}).encode(), {
+                                      "Content-Type": "application/json",
+                                      "X-Veil-Adapter-Token": "fixture-token",
+                                      "X-Veil-Adapter": "chrome-upload",
+                                  })
+                response = connection.getresponse()
+                restored = __import__("json").loads(response.read())
+                self.assertEqual(response.status, 200)
+                self.assertEqual(restored["text"], "电话 13000000000")
                 connection.close()
 
                 connection = HTTPConnection("127.0.0.1", server.server_port, timeout=3)

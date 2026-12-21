@@ -165,11 +165,20 @@ VEIL_ADAPTER_TOKEN=change-me veil-v2 adapters serve \
   --listen 127.0.0.1:8788 --state-dir ~/.local/state/veil/v2
 ```
 
-`adapters/chrome/` 是 Chrome MV3 首个适配器 POC。加载为“未打包扩展”后，在扩展设置中
-填写 loopback 地址、任务 ID 和 token。ChatGPT、Claude、Gemini 的文件选择会先送入
-Veil，成功后浏览器只拿到脱敏镜像，服务不可用会清空选择并提示阻断。表单提交、发送按钮
-和 Enter 发送路径会先调用 Veil 文本接口，失败则阻断。富文本编辑器的专有发送路径仍可能
-需要站点适配器。`scripts/veil-codex-v2` 只为标准 OpenAI API 配置本地网关，
+`adapters/chrome/` 是 Veil 的 Chrome MV3 扩展（`v0.2.0`），已适配
+ChatGPT、Claude、Gemini、AI Studio、DeepSeek、Kimi、豆包、元宝与通义千问。
+运行 `scripts/veil-chrome-adapter start`（或在 `Veil.app` 菜单栏「接入」中一键开启
+**网页 AI（Chrome）**），在 Chrome 加载 `adapters/chrome/` 未打包扩展，再粘贴
+`scripts/veil-chrome-adapter config` 输出的 JSON 即可完成连接并测试。选文件、
+粘贴截图/文档、拖拽上传以及富文本发送（ProseMirror / Quill / `contenteditable` /
+`textarea`）都会先经 Veil 脱敏（支持基于 macOS 零网络 Seatbelt 的 PDFKit + Vision
+OCR 隔离脱敏 `.pdf`/`.png`/`.jpg`/`.webp`/`.tiff`/`.heic`），服务不可用则安全阻断。
+
+命令行独立调用 PDF/图片隔离 OCR 脱敏：
+
+```sh
+veil-v2 media redact scan.pdf --output scan.safe.md --state-dir ~/.local/state/veil/v2
+````scripts/veil-codex-v2` 只为标准 OpenAI API 配置本地网关，
 发现 Codex 私有订阅协议时会明确阻断，绝不把“工作区存在”误报成订阅流量已经受保护。
 
 对于可由命令行或 app-server 启动的 T3 兼容进程，可以使用显式启动器。它会自动创建

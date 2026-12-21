@@ -157,13 +157,22 @@ VEIL_ADAPTER_TOKEN=change-me veil-v2 adapters serve \
   --listen 127.0.0.1:8788 --state-dir ~/.local/state/veil/v2
 ```
 
-`adapters/chrome/` is the first Chrome MV3 adapter proof of concept. Load it as
-an unpacked extension and enter the loopback URL, task ID, and token in its
-options. File selection on ChatGPT, Claude, and Gemini is sent to Veil first.
-The browser receives only the redacted mirror, and an unavailable service
-clears the selection and reports a block. Text is protected before form submit,
-send-button clicks, and Enter-to-send paths. Rich editor-specific paths may
-still require a site adapter. `scripts/veil-codex-v2` configures a local
+`adapters/chrome/` is Veil's MV3 browser extension (`v0.2.0`) supporting
+ChatGPT, Claude, Gemini, AI Studio, DeepSeek, Kimi, Doubao, Yuanbao, and Qwen.
+Run `scripts/veil-chrome-adapter start` (or toggle **网页 AI（Chrome）** in
+`Veil.app`), load `adapters/chrome/` as an unpacked extension, and paste the
+JSON from `scripts/veil-chrome-adapter config` into its options page. File
+selection, pasted screenshots/documents, drag-and-drop uploads, and rich-editor
+sends (ProseMirror / Quill / `contenteditable` / `textarea`) are routed through
+Veil first — including isolated macOS Seatbelt PDFKit + Vision OCR redaction
+for `.pdf`, `.png`, `.jpg`, `.webp`, `.tiff`, and `.heic` — and fail closed if
+Veil is unavailable.
+
+For standalone isolated PDF/image OCR redaction from the CLI:
+
+```sh
+veil-v2 media redact scan.pdf --output scan.safe.md --state-dir ~/.local/state/veil/v2
+``` `scripts/veil-codex-v2` configures a local
 gateway only for standard OpenAI API sessions. It blocks a private Codex
 subscription transport instead of claiming that a workspace alone protects it.
 

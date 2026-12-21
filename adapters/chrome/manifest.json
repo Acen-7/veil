@@ -1,10 +1,14 @@
 {
   "manifest_version": 3,
-  "name": "Veil Protected Uploads",
-  "version": "0.1.0",
-  "description": "Replace selected files with Veil-redacted mirrors before an AI web client uploads them.",
+  "name": "Veil Privacy Guard",
+  "version": "0.2.0",
+  "description": "Local-first privacy guard for web AI chats: redacts prompts, file uploads, pasted screenshots, and dropped documents via Veil.",
   "permissions": ["storage"],
   "host_permissions": ["http://127.0.0.1/*", "http://localhost/*"],
+  "action": {
+    "default_title": "Veil Privacy Guard",
+    "default_popup": "popup.html"
+  },
   "options_page": "options.html",
   "content_scripts": [
     {
@@ -12,7 +16,15 @@
         "https://chatgpt.com/*",
         "https://chat.openai.com/*",
         "https://claude.ai/*",
-        "https://gemini.google.com/*"
+        "https://gemini.google.com/*",
+        "https://aistudio.google.com/*",
+        "https://chat.deepseek.com/*",
+        "https://kimi.moonshot.cn/*",
+        "https://www.kimi.com/*",
+        "https://www.doubao.com/*",
+        "https://yuanbao.tencent.com/*",
+        "https://tongyi.aliyun.com/*",
+        "https://chat.qwen.ai/*"
       ],
       "js": ["content.js"],
       "run_at": "document_start"

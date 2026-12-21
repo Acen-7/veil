@@ -62,6 +62,9 @@ fi
 if "$with_v2"; then
     /bin/sh "$repo/scripts/veil-v2" --check-python
     chmod +x "$repo/scripts/veil-v2"
+    for helper in "$repo/scripts/veil-hooks-install" "$repo/scripts/veil-chrome-adapter"; do
+        [[ -f "$helper" ]] && chmod +x "$helper"
+    done
 fi
 chmod +x "$repo/local_redact.py" "$repo/safe_redact_mcp.py"
 bin="$HOME/.local/bin"

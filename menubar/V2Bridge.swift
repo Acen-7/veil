@@ -23,6 +23,7 @@ struct V2AdapterInfo: Decodable, Identifiable, Sendable, Equatable {
         case "model_provider": return "已接入"
         case "protocol_proxy": return "需显式启动"
         case "extension_pending": return "待装扩展"
+        case "loopback_adapter_active": return "扩展已就绪"
         case "workspace_only": return "未接入"
         default: return available ? enforcement : "未安装"
         }
@@ -64,11 +65,17 @@ struct V2GatewayHealth: Decodable, Sendable, Equatable {
     let policy_epoch: Int
 }
 
+struct V2AdapterHealth: Decodable, Sendable, Equatable {
+    let ok: Bool
+    let ner_enabled: Bool?
+}
+
 struct V2Snapshot: Sendable, Equatable {
     var adapters: [V2AdapterInfo] = []
     var codexHooksInstalled = false
     var claudeHooksInstalled = false
     var codexSidecarInstalled = false
+    var chromeAdapterOnline = false
     var gatewayOnline = false
     var gatewayEpoch: Int?
     var sensitiveRoots: [String] = []
@@ -181,6 +188,21 @@ enum V2Runner {
         return try? JSONDecoder().decode(V2GatewayHealth.self, from: data)
     }
 
+    static func probeChromeAdapterHealth() async -> V2AdapterHealth? {
+        guard let url = URL(string: "http://127.0.0.1:8788/healthz") else { return nil }
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 1.0
+        config.timeoutIntervalForResource = 1.2
+        config.connectionProxyDictionary = [:]
+        let session = URLSession(configuration: config, delegate: LocalHTTPDelegate(), delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+        guard let (data, response) = try? await session.data(from: url),
+              (response as? HTTPURLResponse)?.statusCode == 200 else {
+            return nil
+        }
+        return try? JSONDecoder().decode(V2AdapterHealth.self, from: data)
+    }
+
     static func loadSensitiveRoots() -> [String] {
         let fm = FileManager.default
         var roots: [String] = []
@@ -269,6 +291,7 @@ final class V2ControlModel: ObservableObject {
         next.restoredFilesCount = V2Runner.countRestoredFiles()
 
         async let health = V2Runner.probeGatewayHealth()
+        async let chromeHealth = V2Runner.probeChromeAdapterHealth()
         async let scanRes = V2Runner.runScript(relativePath: "scripts/veil-v2", arguments: ["adapters", "scan"])
         async let hookRes = V2Runner.runScript(relativePath: "scripts/veil-hooks-install", arguments: ["status", "--target", "all"])
         async let sidecarRes = V2Runner.runScript(relativePath: "scripts/veil-codex-native-attach-v2", arguments: ["status"])
@@ -277,6 +300,9 @@ final class V2ControlModel: ObservableObject {
         if let h = await health, h.ok {
             next.gatewayOnline = true
             next.gatewayEpoch = h.policy_epoch
+        }
+        if let ch = await chromeHealth, ch.ok {
+            next.chromeAdapterOnline = true
         }
         let (scanCode, scanOut, _) = await scanRes
         if scanCode == 0, let data = scanOut.data(using: .utf8),
@@ -328,6 +354,44 @@ final class V2ControlModel: ObservableObject {
         runAction(label: remove ? "关闭独立旁路" : "开启独立旁路") {
             await V2Runner.runScript(relativePath: "scripts/veil-codex-native-attach-v2", arguments: args)
         }
+    }
+
+    func toggleChromeAdapter() {
+        let stop = snapshot.chromeAdapterOnline
+        let action = stop ? "stop" : "start"
+        runAction(label: stop ? "关闭网页 AI 服务" : "开启网页 AI 服务") {
+            await V2Runner.runScript(
+                relativePath: "scripts/veil-chrome-adapter",
+                arguments: [action, "--state-dir", V2Runner.vaultDir.path]
+            )
+        }
+    }
+
+    func copyChromeAdapterConfig() {
+        guard !busy else { return }
+        busy = true
+        statusNotice = "正在导出扩展配置…"
+        Task {
+            let (code, out, _) = await V2Runner.runScript(
+                relativePath: "scripts/veil-chrome-adapter",
+                arguments: ["config", "--state-dir", V2Runner.vaultDir.path]
+            )
+            busy = false
+            if code == 0, !out.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let pb = NSPasteboard.general
+                pb.clearContents()
+                pb.setString(out.trimmingCharacters(in: .whitespacesAndNewlines), forType: .string)
+                statusNotice = "已复制扩展 JSON，打开 Chrome 扩展设置粘贴即可"
+            } else {
+                statusNotice = "导出扩展配置失败"
+            }
+        }
+    }
+
+    func openChromeExtensionFolder() {
+        guard let root = V2Runner.resolveRepoRoot() else { return }
+        let extDir = root.appendingPathComponent("adapters/chrome", isDirectory: true)
+        NSWorkspace.shared.open(extDir)
     }
 
     func pickAndRegisterSensitiveRoot() {
@@ -434,6 +498,43 @@ struct V2Panel: View {
                 disabled: v2.busy || !snap.repoAvailable
             ) {
                 v2.toggleHooks(target: "claude", currentlyInstalled: snap.claudeHooksInstalled)
+            }
+            Divider()
+            switchRow(
+                title: "网页 AI（Chrome）",
+                subtitle: snap.chromeAdapterOnline ? "127.0.0.1:8788 已就绪" : "保护网页发送、拖拽与截图上传",
+                isOn: snap.chromeAdapterOnline,
+                disabled: v2.busy || !snap.repoAvailable
+            ) {
+                v2.toggleChromeAdapter()
+            }
+            if snap.chromeAdapterOnline {
+                HStack(spacing: 6) {
+                    Button {
+                        v2.copyChromeAdapterConfig()
+                    } label: {
+                        Text("复制扩展配置")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(v2.busy)
+                    Button {
+                        v2.openChromeExtensionFolder()
+                    } label: {
+                        Text("打开扩展目录")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(v2.busy)
+                    Spacer()
+                }
+                .padding(.top, 2)
             }
         }
         .padding(10)

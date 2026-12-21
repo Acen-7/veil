@@ -3,6 +3,7 @@
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hmac
 import json
+from pathlib import Path
 import re
 import socket
 from urllib.parse import unquote, urlsplit
@@ -18,6 +19,7 @@ UPLOAD = re.compile(r"^/v1/workspaces/([a-f0-9]{32})/upload$")
 STATUS = re.compile(r"^/v1/workspaces/([a-f0-9]{32})/status$")
 MIRROR = re.compile(r"^/v1/workspaces/([a-f0-9]{32})/mirror/(inbox/[a-f0-9]{16}\.[a-z0-9]{1,8})$")
 TEXT = re.compile(r"^/v1/workspaces/([a-f0-9]{32})/text$")
+RESTORE = re.compile(r"^/v1/workspaces/([a-f0-9]{32})/restore$")
 
 
 def _wire(value):
@@ -105,8 +107,15 @@ class AdapterHandler(BaseHTTPRequestHandler):
         if origin is None and self.headers.get("Origin") is not None:
             return
         try:
-            self._auth()
             path = unquote(urlsplit(self.path).path)
+            if path == "/healthz":
+                engine = self.server.workspace.engine
+                self._reply(200, {
+                    "ok": True,
+                    "ner_enabled": bool(engine is not None and getattr(engine, "ner", None) is not None),
+                }, origin=origin)
+                return
+            self._auth()
             match = STATUS.fullmatch(path)
             if match is not None:
                 self._reply(200, self.server.workspace.status(match[1]), origin=origin)
@@ -131,6 +140,9 @@ class AdapterHandler(BaseHTTPRequestHandler):
             text_match = TEXT.fullmatch(path)
             if text_match is not None:
                 return self._text(text_match[1], origin)
+            restore_match = RESTORE.fullmatch(path)
+            if restore_match is not None:
+                return self._restore(restore_match[1], origin)
             match = UPLOAD.fullmatch(path)
             if match is None:
                 raise WorkspaceError("endpoint_forbidden")
@@ -149,7 +161,9 @@ class AdapterHandler(BaseHTTPRequestHandler):
             if len(content) != size:
                 raise WorkspaceError("incomplete_upload")
             mirror = self.server.workspace.materialize_bytes(match[1], filename, content)
+            safe_stem = Path(filename).stem or "redacted"
             self._reply(200, {"task_id": mirror.task_id, "mirror": mirror.relative_path,
+                              "filename": f"{safe_stem}{mirror.suffix}",
                               "source_sha256": mirror.source_sha256, "status": "PROTECTED"}, origin=origin)
         except WorkspaceError as exc:
             self._reject(403 if str(exc) in {"adapter_auth_required", "origin_forbidden"} else 400, str(exc))
@@ -178,6 +192,29 @@ class AdapterHandler(BaseHTTPRequestHandler):
             raise WorkspaceError("invalid_text_shape")
         self._reply(200, {"text": self.server.workspace.protect_text(task_id, value["text"]),
                           "status": "PROTECTED"}, origin=origin)
+
+    def _restore(self, task_id, origin):
+        lengths = self.headers.get_all("Content-Length", [])
+        if len(lengths) != 1 or not lengths[0].isascii() or not lengths[0].isdecimal():
+            raise WorkspaceError("invalid_request_framing")
+        size = int(lengths[0])
+        if not 0 < size <= MAX_TEXT or self.headers.get_content_type() != "application/json":
+            raise WorkspaceError("restore_rejected")
+        adapter = self.headers.get("X-Veil-Adapter")
+        if adapter is None:
+            raise WorkspaceError("adapter_headers_required")
+        self.server.workspace.authorize(task_id, adapter)
+        raw = self.rfile.read(size)
+        if len(raw) != size:
+            raise WorkspaceError("incomplete_restore")
+        try:
+            value = json.loads(raw.decode("utf-8"))
+        except (UnicodeError, json.JSONDecodeError):
+            raise WorkspaceError("invalid_restore_json") from None
+        if not isinstance(value, dict) or set(value) != {"text"} or not isinstance(value["text"], str):
+            raise WorkspaceError("invalid_restore_shape")
+        self._reply(200, {"text": self.server.workspace.restore_display_text(task_id, value["text"]),
+                          "status": "RESTORED_LOCAL_ONLY"}, origin=origin)
 
 
 def serve(address, workspace, *, token):

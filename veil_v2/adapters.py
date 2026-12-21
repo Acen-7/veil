@@ -63,6 +63,20 @@ def _codex_hooks_configured():
     return "veil-v2 hook" in text
 
 
+def _chrome_adapter_running():
+    import http.client
+    conn = http.client.HTTPConnection("127.0.0.1", 8788, timeout=0.4)
+    try:
+        conn.request("GET", "/healthz")
+        resp = conn.getresponse()
+        resp.read(1024)
+        return resp.status == 200
+    except OSError:
+        return False
+    finally:
+        conn.close()
+
+
 def scan_local():
     """Return stable, user-facing status for the first supported adapters."""
     codex = _exists("codex", ("/Applications/Codex.app",))
@@ -70,6 +84,7 @@ def scan_local():
     codex_hooks = codex and _codex_hooks_configured()
     t3 = _exists("t3", ("/Applications/T3 Code.app", "/Applications/T3.app"))
     chrome = _exists("Google Chrome", ("/Applications/Google Chrome.app",))
+    chrome_live = chrome and _chrome_adapter_running()
     codex_enforcement = (
         "sidecar_and_hooks" if (codex_sidecar and codex_hooks) else
         "sidecar_profile" if codex_sidecar else
@@ -102,9 +117,10 @@ def scan_local():
                     "Use the Veil provider entry for a new protected session."),
         AdapterSpec("chrome-upload", "Chrome upload adapter", ("file_upload", "display"),
                     ("browser-dom",), ("subscription", "api"), chrome,
-                    "extension_pending" if chrome else "unavailable",
+                    "loopback_adapter_active" if chrome_live else ("extension_pending" if chrome else "unavailable"),
                     "dom_hook",
-                    "Install the Veil extension before enabling upload protection."),
+                    "Local Chrome adapter is running on 127.0.0.1:8788." if chrome_live else
+                    "Run scripts/veil-chrome-adapter start and load adapters/chrome in Chrome."),
     )
 
 

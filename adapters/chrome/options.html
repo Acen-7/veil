@@ -1,11 +1,31 @@
 <!doctype html>
 <meta charset="utf-8">
-<title>Veil Protected Uploads</title>
-<style>body{font:14px -apple-system,BlinkMacSystemFont,sans-serif;max-width:560px;margin:32px}label{display:block;margin:16px 0 6px}input{width:100%;box-sizing:border-box;padding:8px}button{margin-top:18px;padding:8px 14px}</style>
-<h1>Veil 受保护上传</h1>
-<p>只配置本机 loopback 服务和已经创建的受保护任务。服务不可用时，扩展会清空文件选择。</p>
+<title>Veil Privacy Guard</title>
+<style>
+  body { font: 14px/1.5 -apple-system, BlinkMacSystemFont, sans-serif; max-width: 560px; margin: 28px auto; padding: 0 16px; color: #111827; }
+  h1 { font-size: 20px; margin: 0 0 8px; }
+  p.hint { color: #4b5563; font-size: 13px; margin: 0 0 18px; }
+  label { display: block; margin: 14px 0 6px; font-weight: 500; }
+  input, textarea { width: 100%; box-sizing: border-box; padding: 8px 10px; border: 1px solid #d1d5db; border-radius: 8px; font: 13px ui-monospace, SFMono-Regular, monospace; }
+  .row { display: flex; gap: 10px; align-items: center; margin-top: 18px; }
+  button { padding: 8px 14px; border: 1px solid #d1d5db; border-radius: 8px; background: #fff; cursor: pointer; font-weight: 500; }
+  button.primary { background: #111827; color: #fff; border-color: #111827; }
+  #status { margin-top: 14px; padding: 10px 12px; border-radius: 8px; font-size: 13px; display: none; }
+  #status.ok { display: block; background: #ecfdf5; color: #065f46; border: 1px solid #a7f3d0; }
+  #status.err { display: block; background: #fef2f2; color: #991b1b; border: 1px solid #fecaca; }
+</style>
+<h1>Veil 浏览器保护设置</h1>
+<p class="hint">只连接本机 loopback 服务（127.0.0.1）。可直接粘贴 Veil 菜单栏「复制扩展配置」输出的 JSON 自动填充。服务不可用时，所有上传与发送将安全阻断。</p>
+<label>快速导入 JSON（可选）
+  <textarea id="quickJson" rows="3" placeholder='{"adapterUrl":"http://127.0.0.1:8788","taskId":"...","token":"..."}'></textarea>
+</label>
 <label>Adapter 服务地址<input id="adapterUrl" placeholder="http://127.0.0.1:8788"></label>
-<label>任务 ID<input id="taskId" pattern="[a-f0-9]{32}"></label>
+<label>受保护任务 ID<input id="taskId" pattern="[a-f0-9]{32}" placeholder="32 位十六进制任务 ID"></label>
 <label>Adapter Token<input id="token" type="password"></label>
-<button id="save">保存</button><span id="saved"></span>
+<div class="row">
+  <button id="save" class="primary">保存</button>
+  <button id="test" type="button">测试连接</button>
+  <span id="saved"></span>
+</div>
+<div id="status"></div>
 <script src="options.js"></script>
