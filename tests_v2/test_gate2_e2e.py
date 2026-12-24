@@ -342,6 +342,12 @@ class Gate2(unittest.TestCase):
         self.assertGreaterEqual(compound_hits / compound_total, .998)
 
     def test_gateway_prefix_and_tools_both_protocols(self):
+        """Verify the Agent-to-cloud gate across two turns and both protocols.
+
+        The second turn re-enters assistant tool calls and tool output through
+        the gateway. The independent Mock Cloud therefore observes the actual
+        model-bound wire after local-agent activity has been included.
+        """
         with loopback(self.engine) as (gateway, cloud, ledger, _):
             for path in (MESSAGES + "?beta=true", RESPONSES):
                 for name in ("bash", "curl", "unknown"):

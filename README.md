@@ -141,9 +141,123 @@ veil-v2 purge --vault-dir ~/.local/state/veil-v2
 veil-v2 audit --vault-dir ~/.local/state/veil-v2
 ```
 
+### Protected workspace and first adapter POC
+
+The protected workspace is V2's local security boundary. Each task has an
+isolated mapping and `PROTECTED` state. Only verified redacted mirrors are
+stored there. Originals are never copied into the workspace, and restoration
+always creates a new destination. Unregistered roots, unsupported formats,
+source drift, and failed restoration block the operation.
+
+```sh
+veil-v2 workspace register-root "$HOME/Documents/private" --state-dir ~/.local/state/veil/v2
+veil-v2 workspace create --recipient codex-cli --state-dir ~/.local/state/veil/v2
+
+VEIL_ADAPTER_TOKEN=change-me veil-v2 adapters serve \
+  --listen 127.0.0.1:8788 --state-dir ~/.local/state/veil/v2
+```
+
+`adapters/chrome/` is the first Chrome MV3 adapter proof of concept. Load it as
+an unpacked extension and enter the loopback URL, task ID, and token in its
+options. File selection on ChatGPT, Claude, and Gemini is sent to Veil first.
+The browser receives only the redacted mirror, and an unavailable service
+clears the selection and reports a block. Text is protected before form submit,
+send-button clicks, and Enter-to-send paths. Rich editor-specific paths may
+still require a site adapter. `scripts/veil-codex-v2` configures a local
+gateway only for standard OpenAI API sessions. It blocks a private Codex
+subscription transport instead of claiming that a workspace alone protects it.
+
+For a T3-compatible command or app-server host, use the explicit wrapper below.
+It creates a task automatically, exports the protected task contract, and
+restricts the child to the loopback gateway. It does not attach to an already
+running T3 GUI process or intercept its private subscription sockets.
+
+```sh
+VEIL_V2_WORKSPACE_DIR=~/.local/state/veil/v2 \
+VEIL_T3_GATEWAY_URL=http://127.0.0.1:8787 \
+VEIL_T3_CLIENT_TOKEN="$(cat ~/.local/state/veil-v2/client.token)" \
+scripts/veil-t3-v2 exec t3-compatible-command
+```
+
+For a standard API session, start `serve --workspace-dir`, then run the
+launcher. It defaults to `~/.local/state/veil/v2` and
+`http://127.0.0.1:8787`, creates a task automatically, and tries to read the
+gateway's `client.token`. Pass a task ID explicitly when you need audit-level
+binding. It does not edit `~/.codex/config.toml`.
+
+```sh
+VEIL_V2_WORKSPACE_DIR=~/.local/state/veil/v2 \
+VEIL_CODEX_GATEWAY_URL=http://127.0.0.1:8787 \
+VEIL_CODEX_CLIENT_TOKEN="$(cat ~/.local/state/veil-v2/client.token)" \
+scripts/veil-codex-v2 exec "Read the redacted file in the protected workspace"
+```
+
+Codex's experimental app-server offers a separate subscription-compatible
+protocol probe. `scripts/veil-codex-app-server-v2` proxies the local WebSocket
+and JSON-RPC protocol, protects `turn/start` and `turn/steer` text, blocks local
+path inputs, and lets the child app-server keep its own OAuth connection. It
+does not MITM vendor TLS or claim full coverage for opaque app-server tool and
+attachment sinks. This is a research adapter, not a Veil user interface or a
+daily launcher.
+
+```sh
+scripts/veil-codex-app-server-v2 exec codex app-server --listen stdio://
+```
+
+For an isolated protocol experiment, expose a protected Unix endpoint and
+connect a Codex client with its remote option.
+
+```sh
+scripts/veil-codex-app-server-v2 serve --socket "$HOME/.local/state/veil/v2/codex.sock"
+codex --remote "unix://$HOME/.local/state/veil/v2/codex.sock"
+```
+
+The subscription launcher is also an explicit experiment helper. It starts and
+cleans up the protected endpoint automatically, but it is not transparent
+coverage for the normal native Codex startup.
+
+```sh
+scripts/veil-codex-subscription-v2 exec --json "Say exactly READY and nothing else"
+```
+
+### Zero-risk native client hooks & Codex sidecar profile
+
+For daily Claude Code and Codex CLI use without proxying private OAuth channels
+or editing `~/.codex/config.toml`, install Veil's official lifecycle hooks:
+
+```sh
+scripts/veil-hooks-install install --target all
+scripts/veil-hooks-install status --target all
+```
+
+- `UserPromptSubmit`: blocks prompts containing sensitive identifiers (using the
+  warm loopback gateway `/v2/detect` INT8 NER when running, with local INT8 and
+  rule fallbacks) before cloud egress and copies a redacted draft to clipboard.
+- `PreToolUse`: auto-scans documents (`.md`, `.txt`, `.csv`, `.docx`, `.xlsx`,
+  `.ofd`) globally and under registered sensitive roots, seamlessly rewriting
+  `Read` and safe shell reads (`cat`/`head`/`tail`/`nl`/`less`/`more`) to
+  verified redacted mirrors, while denying unsafe shell reads (`grep`/`rg`/pipes/
+  inline scripts) and private vault access.
+- `PostToolUse` & `Stop`: redacts sensitive entities in third-party MCP tool
+  outputs in place, saves local `.veil-restored` sibling copies for written
+  files, and restores final replies locally into `~/.local/state/veil/v2/hook-restored`.
+
+For explicit API-key Codex Responses runs through the loopback gateway without
+modifying `~/.codex/config.toml`, install the opt-in sidecar profile
+(`~/.codex/veil.config.toml`):
+
+```sh
+scripts/veil-codex-native-attach-v2 install
+scripts/veil-codex-native-attach-v2 status
+```
+
+Start the gateway with `--workspace-dir ~/.local/state/veil/v2` to bind
+`X-Veil-Task-Id` and `X-Veil-Adapter` headers. A failed binding is rejected
+before any upstream connection.
+
 **Capability boundaries**:
-- **L1 Data Airlock** (`veil-redact`, `veil-mcp`, `Veil.app`): covers explicitly processed files, tables, and clipboard payloads.
-- **L2 Communication Customs** (`veil-v2`): covers supported standard API requests routed through the loopback gateway; personal OAuth/subscription channels are intentionally not proxied or MITM'd.
+- **L1 Data Airlock** (`veil-redact`, `veil-mcp`, `Veil.app`, `veil-v2 hook`): covers explicitly processed files, tables, clipboard payloads, and hooked Claude Code / Codex CLI tool and prompt boundaries.
+- **L2 Communication Customs** (`veil-v2 serve`): covers supported standard API-key requests routed through the loopback gateway (`/v1/messages`, `/v1/responses`), plus local-only warm detection on `POST /v2/detect`. Never proxies/MITMs personal OAuth subscription channels.
 - **Optional L2+ Direct Socket Fence** runs a harness under macOS Seatbelt and restricts network egress to the loopback gateway port. Use it with a non-nested harness. Clipboard IPC and writes to local or synced folders remain available.
 
 ```sh

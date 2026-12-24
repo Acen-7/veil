@@ -1,183 +1,399 @@
 import AppKit
 import SwiftUI
 
-struct Dashboard: View {
-    private enum Detail: String, CaseIterable {
+enum DashboardTab: String, CaseIterable {
+    case overview = "总览"
+    case attach = "接入"
+    case stats = "统计"
+}
+
+@MainActor
+final class DashboardUIState: ObservableObject {
+    enum Detail: String, CaseIterable {
         case events = "最近记录"
         case distribution = "分布统计"
     }
 
+    @Published var tab = DashboardTab.overview
+    @Published var range = AuditRange.today
+    @Published var detail = Detail.events
+}
+
+@MainActor
+final class PublicLookupModel: ObservableObject {
+    @Published var input: [String: String] = [:]
+    @Published var preview = ""
+    @Published var notice = ""
+    @Published var generating = false
+
+    func reset() {
+        input = [:]
+        preview = ""
+        notice = ""
+        generating = false
+    }
+}
+
+struct Dashboard: View {
     @ObservedObject var model: DashboardModel
     @ObservedObject var quick: QuickActionController
-    @State private var range = AuditRange.today
-    @State private var detail = Detail.events
+    @ObservedObject var v2: V2ControlModel
+    @ObservedObject var ui: DashboardUIState
+    @ObservedObject var lookup: PublicLookupModel
+
+    init(model: DashboardModel, quick: QuickActionController,
+         v2: V2ControlModel? = nil, ui: DashboardUIState? = nil, lookup: PublicLookupModel? = nil) {
+        self.model = model
+        self.quick = quick
+        self.v2 = v2 ?? V2ControlModel()
+        self.ui = ui ?? DashboardUIState()
+        self.lookup = lookup ?? PublicLookupModel()
+    }
 
     var body: some View {
-        let summary = model.snapshot[range]
-        VStack(spacing: 9) {
+        VStack(spacing: 10) {
             header
             if quick.showingQuery {
-                PublicLookupForm { quick.showingQuery = false }
+                PublicLookupForm(lookup: lookup) {
+                    lookup.reset()
+                    quick.showingQuery = false
+                }
             } else {
-                modeStrip
-                quickStrip
-                statistics(summary)
+                topNav
+                switch ui.tab {
+                case .overview:
+                    overviewContent
+                case .attach:
+                    V2Panel(v2: v2)
+                case .stats:
+                    statsContent
+                }
+                footer
             }
         }
         .padding(14)
         .frame(width: 360)
     }
 
-    private var modeStrip: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            HStack(spacing: 8) {
-                Picker("脱敏模式", selection: Binding(get: { quick.pasteMode }, set: quick.selectMode)) {
-                    ForEach(PasteMode.allCases, id: \.self) { mode in
-                        Text(mode.label).tag(mode)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                Button { quick.showingQuery = true } label: {
-                    Label("公开查询", systemImage: "magnifyingglass")
-                }
-                .help("仅生成查询词，不联网，不改变脱敏模式")
-            }
-            .disabled(quick.isBusy)
-            Text(quick.pasteMode == .strict
-                 ? "隐藏姓名，私人地址最多保留至区县"
-                 : "隐藏姓名，保留街道和小区，遮盖门牌房号")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-        }
-    }
-
-    @ViewBuilder
-    private func statistics(_ summary: AuditSummary) -> some View {
-        Picker("统计范围", selection: $range) {
-            ForEach(AuditRange.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-        }
-        .pickerStyle(.segmented)
-        .labelsHidden()
-        HStack(spacing: 5) {
-            metric("已替换实体", summary.counts.total.formatted())
-            metric("处理次数", summary.successful.formatted())
-            metric("平均耗时", summary.averageDuration.map { "\($0.formatted(.number.precision(.fractionLength(0...1)))) ms" } ?? "—")
-            metric("安全拦截", summary.blocked.formatted(), tint: summary.blocked > 0 ? .orange : .primary)
-        }
-        VStack(alignment: .leading, spacing: 8) {
-            composition(summary.counts)
-            Divider()
-            trend(model.snapshot.dailySeries)
-        }
-        .padding(10)
-        .background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 10))
-
-        Picker("详情", selection: $detail) {
-            ForEach(Detail.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-        }
-        .pickerStyle(.segmented)
-        .labelsHidden()
-        details(summary)
-            .frame(height: 175)
-        Divider()
-        HStack {
-            Text("零明文统计 · 已存 \(model.snapshot.dictionaries) 组本地词表")
-                .monospacedDigit()
-            Spacer()
-            Button("退出") { NSApplication.shared.terminate(nil) }
-                .buttonStyle(.plain)
-        }
-        .font(.caption)
-        .foregroundStyle(.secondary)
-    }
+    // MARK: - Header & Navigation
 
     private var header: some View {
         let (label, color) = engine
         return HStack(spacing: 7) {
             Image(systemName: "shield.lefthalf.filled")
-                .font(.system(size: 17, weight: .medium))
+                .font(.system(size: 16, weight: .semibold))
                 .foregroundStyle(Color.accentColor)
                 .accessibilityHidden(true)
-            Text("Veil").font(.system(size: 15, weight: .semibold))
-            HStack(spacing: 5) {
+            Text("Veil")
+                .font(.system(size: 15, weight: .semibold))
+            HStack(spacing: 4) {
                 Circle().fill(color).frame(width: 5, height: 5)
                 Text(label).font(.system(size: 10, weight: .medium)).monospacedDigit()
             }
             .padding(.horizontal, 7)
-            .padding(.vertical, 4)
+            .padding(.vertical, 3)
             .background(color.opacity(0.12), in: Capsule())
             Spacer()
-            Button(action: model.refresh) { Image(systemName: "arrow.clockwise") }
-                .buttonStyle(.borderless)
-                .disabled(model.refreshing)
-                .accessibilityLabel("刷新")
-                .help("立即刷新")
+            Button {
+                quick.showingQuery = true
+            } label: {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .frame(width: 24, height: 24)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(quick.isBusy)
+            .accessibilityLabel("公开查询")
+            .help("公开查询：仅在本机生成查询词，不联网")
+
+            Button {
+                model.refresh()
+                v2.refresh()
+            } label: {
+                Image(systemName: "arrow.clockwise")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .frame(width: 24, height: 24)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(model.refreshing || v2.busy)
+            .accessibilityLabel("刷新")
+            .help("立即刷新全部状态")
         }
     }
 
-    private var quickStrip: some View {
-        HStack(spacing: 5) {
-            Button {
-                quick.hotkeysEnabled.toggle()
-            } label: {
-                HStack(spacing: 4) {
-                    Circle()
-                        .fill(quick.hotkeysEnabled ? (quick.accessibilityTrusted ? Color.green : Color.orange) : Color.secondary.opacity(0.4))
-                        .frame(width: 5, height: 5)
-                    Text("⌥V 智能脱敏/还原")
-                        .font(.system(size: 10.5, weight: .medium))
-                        .lineLimit(1)
-                }
-                .padding(.horizontal, 7)
-                .padding(.vertical, 4)
-                .background(.primary.opacity(0.055), in: Capsule())
-            }
-            .buttonStyle(.plain)
-            .fixedSize(horizontal: true, vertical: false)
-            .help(quick.hotkeysEnabled ? "点击暂停全局快捷键（⌘C 照常复制，⌥V 自动识别脱敏或还原粘贴）" : "点击开启全局快捷键")
-
-            if quick.hotkeysEnabled && !quick.accessibilityTrusted {
-                Button("授权权限") {
-                    quick.requestAccessibilityPermission()
-                }
-                .font(.system(size: 10, weight: .medium))
-                .foregroundStyle(.orange)
-                .lineLimit(1)
-                .buttonStyle(.plain)
-                .fixedSize(horizontal: true, vertical: false)
-                .help("⌥V 自动粘贴需要系统辅助功能权限")
-            }
-
-            Spacer(minLength: 4)
-
-            Button {
-                quick.restoreClipboardOnly()
-            } label: {
-                Text("还原剪贴板")
-                    .font(.system(size: 10.5, weight: .medium))
-                    .lineLimit(1)
-            }
-            .buttonStyle(.borderless)
-            .fixedSize(horizontal: true, vertical: false)
-            .disabled(quick.isBusy)
-            .help("将剪贴板中的占位符或脱敏文档还原为明文")
-
-            if model.snapshot.tempDictionaries > 0 {
+    private var topNav: some View {
+        HStack(spacing: 3) {
+            ForEach(DashboardTab.allCases, id: \.self) { tab in
+                let selected = ui.tab == tab
                 Button {
-                    quick.purgeAllTempMappings()
+                    ui.tab = tab
                 } label: {
-                    Text("清临时(\(model.snapshot.tempDictionaries))")
-                        .font(.system(size: 10.5))
+                    Text(tab.rawValue)
+                        .font(.system(size: 11.5, weight: selected ? .semibold : .regular))
+                        .foregroundStyle(selected ? Color.primary : Color.secondary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                        .background(
+                            selected ? Color.primary.opacity(0.12) : Color.clear,
+                            in: RoundedRectangle(cornerRadius: 6)
+                        )
+                        .contentShape(RoundedRectangle(cornerRadius: 6))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(3)
+        .background(.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    // MARK: - Tab 1: Overview (Interactive Control Center)
+
+    private var overviewContent: some View {
+        let today = model.snapshot[.today]
+        let snap = v2.snapshot
+        let hooksOn = snap.codexHooksInstalled || snap.claudeHooksInstalled
+        let hotkeyNeedsPerm = quick.hotkeysEnabled && !quick.accessibilityTrusted
+        let hotkeyOn = quick.hotkeysEnabled && quick.accessibilityTrusted
+
+        return VStack(spacing: 8) {
+            card {
+                HStack(spacing: 8) {
+                    controlTile(
+                        title: "AI 防护",
+                        status: hookSummary(snap),
+                        icon: "shield.checkerboard",
+                        state: hooksOn ? .on : .off,
+                        disabled: v2.busy || !snap.repoAvailable
+                    ) {
+                        v2.toggleAllHooks()
+                    }
+                    controlTile(
+                        title: "⌥V 快捷键",
+                        status: hotkeyNeedsPerm ? "点此授权" : (hotkeyOn ? "已开启" : "已关闭"),
+                        icon: "doc.on.clipboard",
+                        state: hotkeyNeedsPerm ? .warning : (hotkeyOn ? .on : .off),
+                        disabled: quick.isBusy
+                    ) {
+                        if hotkeyNeedsPerm {
+                            quick.requestAccessibilityPermission()
+                        } else {
+                            quick.hotkeysEnabled.toggle()
+                        }
+                    }
+                }
+                if let notice = v2.statusNotice, !notice.isEmpty {
+                    Text(notice)
+                        .font(.system(size: 10))
                         .foregroundStyle(.secondary)
-                        .monospacedDigit()
+                        .lineLimit(1)
+                } else if hotkeyNeedsPerm {
+                    Text("⌥V 需要辅助功能权限，点击右侧卡片授权")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.orange)
                         .lineLimit(1)
                 }
-                .buttonStyle(.borderless)
-                .fixedSize(horizontal: true, vertical: false)
-                .disabled(quick.isBusy)
-                .help("立即清空所有 24 小时临时脱敏映射")
             }
+
+            card {
+                Text("今日统计").font(.caption.weight(.semibold))
+                HStack(spacing: 5) {
+                    metric("替换实体", today.counts.total.formatted())
+                    metric("处理次数", today.successful.formatted())
+                    metric("安全拦截", today.blocked.formatted(),
+                           tint: today.blocked > 0 ? .orange : .primary)
+                    metric("本地词表", model.snapshot.dictionaries.formatted())
+                }
+                if snap.restoredFilesCount > 0 {
+                    Divider()
+                    Button {
+                        v2.openRestoredDirectory()
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "doc.text")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(Color.accentColor)
+                            Text("已还原 \(snap.restoredFilesCount) 份结果")
+                                .font(.system(size: 11, weight: .medium))
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.vertical, 2)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+
+    // MARK: - Tab 3: Stats (Zero-Plaintext Analytics)
+
+    private var statsContent: some View {
+        let summary = model.snapshot[ui.range]
+        return VStack(spacing: 8) {
+            HStack(spacing: 4) {
+                Text("统计范围").font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                ForEach(AuditRange.allCases, id: \.self) { range in
+                    let active = ui.range == range
+                    Button {
+                        ui.range = range
+                    } label: {
+                        Text(range.rawValue)
+                            .font(.system(size: 10.5, weight: active ? .semibold : .regular))
+                            .foregroundStyle(active ? Color.accentColor : Color.secondary)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(active ? Color.accentColor.opacity(0.14) : Color.clear, in: Capsule())
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            HStack(spacing: 5) {
+                metric("已替换实体", summary.counts.total.formatted())
+                metric("处理次数", summary.successful.formatted())
+                metric("平均耗时", summary.averageDuration.map { "\($0.formatted(.number.precision(.fractionLength(0...1)))) ms" } ?? "—")
+                metric("安全拦截", summary.blocked.formatted(), tint: summary.blocked > 0 ? .orange : .primary)
+            }
+
+            card {
+                composition(summary.counts)
+                Divider()
+                trend(model.snapshot.dailySeries)
+            }
+
+            card {
+                HStack(spacing: 4) {
+                    ForEach(DashboardUIState.Detail.allCases, id: \.self) { item in
+                        let active = ui.detail == item
+                        Button {
+                            ui.detail = item
+                        } label: {
+                            Text(item.rawValue)
+                                .font(.caption.weight(active ? .semibold : .regular))
+                                .foregroundStyle(active ? Color.primary : Color.secondary)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 3)
+                                .background(active ? Color.primary.opacity(0.08) : Color.clear, in: RoundedRectangle(cornerRadius: 5))
+                                .contentShape(RoundedRectangle(cornerRadius: 5))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    Spacer()
+                }
+                Divider()
+                details(summary)
+                    .frame(height: summary.recent.isEmpty && ui.detail == .events ? 68 : 132)
+            }
+        }
+    }
+
+    // MARK: - Footer & Shared Components
+
+    private var footer: some View {
+        VStack(spacing: 6) {
+            Divider()
+            HStack {
+                Text("零明文统计 · 过期映射自动清理")
+                Spacer()
+                Button {
+                    NSApplication.shared.terminate(nil)
+                } label: {
+                    Text("退出")
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        }
+    }
+
+    private func card<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            content()
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    private enum TileState {
+        case on, warning, off
+    }
+
+    private func controlTile(title: String, status: String, icon: String, state: TileState, disabled: Bool, action: @escaping () -> Void) -> some View {
+        let accent: Color = switch state {
+        case .on: .accentColor
+        case .warning: .orange
+        case .off: .secondary
+        }
+        let dot: Color = switch state {
+        case .on: .green
+        case .warning: .orange
+        case .off: .secondary.opacity(0.45)
+        }
+        let fill: Color = switch state {
+        case .on: Color.accentColor.opacity(0.14)
+        case .warning: Color.orange.opacity(0.14)
+        case .off: Color.primary.opacity(0.045)
+        }
+        let stroke: Color = switch state {
+        case .on: Color.accentColor.opacity(0.32)
+        case .warning: Color.orange.opacity(0.35)
+        case .off: Color.clear
+        }
+
+        return Button(action: action) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 4) {
+                    Image(systemName: icon)
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(state == .off ? Color.secondary : accent)
+                    Spacer(minLength: 2)
+                    Circle().fill(dot).frame(width: 5.5, height: 5.5)
+                }
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(title)
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Text(status)
+                        .font(.system(size: 10))
+                        .foregroundStyle(state == .warning ? Color.orange : Color.secondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 8)
+            .background(fill, in: RoundedRectangle(cornerRadius: 8))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8)
+                    .strokeBorder(stroke, lineWidth: 0.75)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 8))
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .opacity(disabled ? 0.55 : 1.0)
+    }
+
+    private func hookSummary(_ snap: V2Snapshot) -> String {
+        switch (snap.codexHooksInstalled, snap.claudeHooksInstalled) {
+        case (true, true): return "已开启"
+        case (true, false): return "仅 Codex"
+        case (false, true): return "仅 Claude"
+        case (false, false): return "已关闭"
         }
     }
 
@@ -194,14 +410,14 @@ struct Dashboard: View {
     }
 
     private func metric(_ label: String, _ value: String, tint: Color = .primary) -> some View {
-        VStack(spacing: 3) {
+        VStack(spacing: 2) {
             Text(value)
-                .font(.system(size: 19, weight: .semibold))
+                .font(.system(size: 17, weight: .semibold))
                 .monospacedDigit()
                 .foregroundStyle(tint)
                 .lineLimit(1)
                 .minimumScaleFactor(0.55)
-            Text(label).font(.system(size: 10)).foregroundStyle(.secondary)
+            Text(label).font(.system(size: 9.5)).foregroundStyle(.secondary)
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 6)
@@ -242,7 +458,7 @@ struct Dashboard: View {
                 }
             }
         }
-        .frame(height: 7)
+        .frame(height: 6)
         .clipShape(Capsule())
         .accessibilityHidden(true)
     }
@@ -254,14 +470,14 @@ struct Dashboard: View {
             HStack(spacing: 4) {
                 ForEach(days) { day in
                     let count = day.activity.entities
-                    let height = max(3, 44 * Double(count) / Double(peak))
+                    let height = max(3, 34 * Double(count) / Double(peak))
                     let color = day.isToday ? Color.accentColor : (count > 0 ? .accentColor : .primary)
                     let opacity = count > 0 ? (day.isToday ? 1.0 : 0.44) : (day.isToday ? 0.24 : 0.08)
                     VStack(spacing: 3) {
                         RoundedRectangle(cornerRadius: 3)
                             .fill(color.opacity(opacity))
                             .frame(width: 11, height: height)
-                            .frame(height: 44, alignment: .bottom)
+                            .frame(height: 34, alignment: .bottom)
                         Text(day.weekday)
                             .font(.system(size: 10, weight: day.isToday ? .semibold : .regular))
                             .foregroundStyle(day.isToday ? Color.accentColor : .secondary)
@@ -271,22 +487,22 @@ struct Dashboard: View {
                     .accessibilityLabel("星期\(day.weekday)\(day.isToday ? "，今天" : "")，\(count) 个实体，\(day.activity.calls) 次处理")
                 }
             }
-            .frame(height: 60)
+            .frame(height: 50)
         }
     }
 
     @ViewBuilder
     private func details(_ summary: AuditSummary) -> some View {
-        if detail == .events && summary.recent.isEmpty {
-            VStack(spacing: 6) {
-                Image(systemName: "tray").font(.title3).accessibilityHidden(true)
+        if ui.detail == .events && summary.recent.isEmpty {
+            HStack(spacing: 6) {
+                Image(systemName: "tray").font(.callout).accessibilityHidden(true)
                 Text("暂无脱敏记录").font(.caption)
             }
             .foregroundStyle(.secondary)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             ScrollView {
-                if detail == .events {
+                if ui.detail == .events {
                     LazyVStack(spacing: 0) {
                         ForEach(summary.recent) { event in
                             eventRow(event)
@@ -371,63 +587,62 @@ struct Dashboard: View {
 }
 
 private struct PublicLookupForm: View {
+    @ObservedObject var lookup: PublicLookupModel
     let close: () -> Void
-    @State private var input: [String: String] = [:]
-    @State private var preview = ""
-    @State private var notice = ""
-    @State private var generating = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Button(action: close) { Label("返回", systemImage: "chevron.left") }
                     .buttonStyle(.borderless)
                 Spacer()
                 Text("公开查询").font(.headline)
             }
-            Text("仅填写已确认公开的信息。查询词在本机生成，不联网，也不会改变 ⌥V 的脱敏模式。")
-                .font(.callout)
+            Text("仅填写已确认公开的信息。查询词在本机生成，不联网。")
+                .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             ForEach(PublicLookup.fields, id: \.self) { field in
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: 3) {
                     Text(field).font(.caption)
                     TextField("选填", text: Binding(
-                        get: { input[field, default: ""] },
-                        set: { input[field] = $0; preview = ""; notice = "" }
+                        get: { lookup.input[field, default: ""] },
+                        set: { lookup.input[field] = $0; lookup.preview = ""; lookup.notice = "" }
                     ))
                     .accessibilityLabel(field)
                     .textFieldStyle(.roundedBorder)
-                    .disabled(generating)
+                    .disabled(lookup.generating)
                 }
             }
-            Button(generating ? "正在生成…" : "生成查询词") {
-                generating = true
-                notice = ""
-                preview = ""
+            Button(lookup.generating ? "正在生成…" : "生成查询词") {
+                lookup.generating = true
+                lookup.notice = ""
+                lookup.preview = ""
+                let fields = lookup.input
                 Task {
-                    defer { generating = false }
+                    defer { lookup.generating = false }
                     do {
-                        preview = try await PublicLookup.generate(input)
+                        lookup.preview = try await PublicLookup.generate(fields)
                     } catch {
-                        notice = "未生成查询词，请检查字段格式及公开范围。"
+                        lookup.notice = "未生成查询词，请检查字段格式及公开范围。"
                     }
                 }
             }
             .buttonStyle(.borderedProminent)
-            .disabled(generating || input.values.allSatisfy { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
+            .disabled(lookup.generating || lookup.input.values.allSatisfy { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
             Divider()
-            Text(preview.isEmpty ? "预览确认后可复制查询词" : preview)
-                .foregroundStyle(preview.isEmpty ? Color.secondary : Color.primary)
+            Text(lookup.preview.isEmpty ? "预览确认后可复制查询词" : lookup.preview)
+                .font(.callout)
+                .foregroundStyle(lookup.preview.isEmpty ? Color.secondary : Color.primary)
                 .fixedSize(horizontal: false, vertical: true)
             HStack {
                 Button("复制查询词") {
                     let board = NSPasteboard.general
                     board.clearContents()
-                    notice = board.setString(preview, forType: .string) ? "已复制" : "复制失败"
+                    lookup.notice = board.setString(lookup.preview, forType: .string) ? "已复制" : "复制失败"
                 }
-                .disabled(preview.isEmpty)
-                Text(notice).font(.caption).foregroundStyle(.secondary)
+                .disabled(lookup.preview.isEmpty)
+                Text(lookup.notice).font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }

@@ -1,0 +1,168 @@
+#!/usr/bin/env python3
+"""Safe opt-in installer for zero-risk Veil native client hooks (Codex / Claude Code).
+
+Merges only Veil-tagged hook entries into $CODEX_HOME/hooks.json and/or
+$CLAUDE_HOME/settings.json without touching existing user hooks or provider
+configs. Creates timestamped 0600 backups before any write and validates JSON.
+"""
+
+import argparse
+from datetime import datetime
+import json
+import os
+from pathlib import Path
+import shutil
+import sys
+
+
+EVENTS = ("UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop")
+VEIL_MARKER = "veil-v2 hook"
+
+
+def repo_root():
+    return Path(__file__).resolve().parents[1]
+
+
+def hook_command(state_dir=None):
+    script = str(repo_root() / "scripts" / "veil-v2")
+    if state_dir:
+        return f"{script} hook --state-dir {state_dir}"
+    return f"{script} hook"
+
+
+def is_veil_entry(group):
+    if not isinstance(group, dict):
+        return False
+    hooks = group.get("hooks")
+    if not isinstance(hooks, list):
+        return False
+    return any(isinstance(h, dict) and VEIL_MARKER in str(h.get("command", "")) for h in hooks)
+
+
+def build_group(event, cmd):
+    entry = {
+        "type": "command",
+        "command": cmd,
+        "statusMessage": f"Veil privacy guard ({event})",
+    }
+    if event in ("PreToolUse", "PostToolUse"):
+        return {"matcher": ".*", "hooks": [entry]}
+    return {"hooks": [entry]}
+
+
+def load_json(path):
+    if not path.exists():
+        return {}
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"Expected JSON object in {path}")
+    return data
+
+
+def save_json_with_backup(path, data):
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if path.exists():
+        stamp = datetime.now().strftime("%Y%m%d%H%M%S")
+        backup = path.with_name(f"{path.name}.veil-backup.{stamp}")
+        shutil.copy2(path, backup)
+        backup.chmod(0o600)
+    rendered = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+    json.loads(rendered)  # verify valid JSON before replacing
+    tmp = path.with_name(f".{path.name}.veil-tmp.{os.getpid()}")
+    tmp.write_text(rendered, encoding="utf-8")
+    tmp.chmod(0o600)
+    os.replace(tmp, path)
+
+
+def target_paths(target):
+    codex_home = Path(os.environ.get("CODEX_HOME", "~/.codex")).expanduser()
+    claude_home = Path(os.environ.get("CLAUDE_HOME", "~/.claude")).expanduser()
+    mapping = {
+        "codex": codex_home / "hooks.json",
+        "claude": claude_home / "settings.json",
+    }
+    if target == "all":
+        return list(mapping.items())
+    return [(target, mapping[target])]
+
+
+def install_target(name, path, cmd):
+    data = load_json(path)
+    hooks = data.setdefault("hooks", {})
+    if not isinstance(hooks, dict):
+        raise ValueError(f"Invalid 'hooks' field in {path}")
+    for event in EVENTS:
+        existing = hooks.get(event)
+        if existing is None:
+            existing = []
+        if not isinstance(existing, list):
+            raise ValueError(f"Invalid hooks.{event} list in {path}")
+        cleaned = [group for group in existing if not is_veil_entry(group)]
+        cleaned.append(build_group(event, cmd))
+        hooks[event] = cleaned
+    save_json_with_backup(path, data)
+    print(f"Installed Veil hooks for {name}: {path}")
+
+
+def uninstall_target(name, path):
+    if not path.exists():
+        print(f"No hook config for {name}: {path}")
+        return
+    data = load_json(path)
+    hooks = data.get("hooks")
+    if not isinstance(hooks, dict):
+        print(f"No Veil hooks found for {name}: {path}")
+        return
+    changed = False
+    for event in EVENTS:
+        existing = hooks.get(event)
+        if not isinstance(existing, list):
+            continue
+        cleaned = [group for group in existing if not is_veil_entry(group)]
+        if len(cleaned) != len(existing):
+            changed = True
+            if cleaned:
+                hooks[event] = cleaned
+            else:
+                hooks.pop(event, None)
+    if changed:
+        save_json_with_backup(path, data)
+        print(f"Removed Veil hooks for {name}: {path}")
+    else:
+        print(f"No Veil hooks present for {name}: {path}")
+
+
+def status_target(name, path):
+    if not path.exists():
+        print(f"{name}: absent ({path})")
+        return
+    try:
+        data = load_json(path)
+    except Exception as exc:
+        print(f"{name}: invalid ({exc})")
+        return
+    hooks = data.get("hooks") if isinstance(data.get("hooks"), dict) else {}
+    present = [e for e in EVENTS if isinstance(hooks.get(e), list) and any(is_veil_entry(g) for g in hooks[e])]
+    state = "installed" if len(present) == len(EVENTS) else ("partial" if present else "absent")
+    print(f"{name}: {state} events={','.join(present) or 'none'} ({path})")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=("install", "status", "uninstall"))
+    parser.add_argument("--target", choices=("codex", "claude", "all"), default="codex")
+    parser.add_argument("--state-dir", help="Optional custom Veil state directory for hooks")
+    args = parser.parse_args(argv)
+    cmd = hook_command(args.state_dir)
+    for name, path in target_paths(args.target):
+        if args.action == "install":
+            install_target(name, path, cmd)
+        elif args.action == "uninstall":
+            uninstall_target(name, path)
+        else:
+            status_target(name, path)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

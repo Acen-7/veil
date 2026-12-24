@@ -256,6 +256,9 @@ private final class ShieldActivityView: NSView {
 final class Veil: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let model = DashboardModel()
     private let quick = QuickActionController()
+    private let v2 = V2ControlModel()
+    private let ui = DashboardUIState()
+    private let lookup = PublicLookupModel()
     private let popover = NSPopover()
     private var statusItem: NSStatusItem?
     private let activityView = ShieldActivityView(frame: .zero)
@@ -306,10 +309,10 @@ final class Veil: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
         popover.behavior = .transient
         popover.delegate = self
-        let host = NSHostingController(rootView: Dashboard(model: model, quick: quick))
+        let host = NSHostingController(rootView: Dashboard(model: model, quick: quick, v2: v2, ui: ui, lookup: lookup))
         host.sizingOptions = [.preferredContentSize]
         popover.contentViewController = host
-        popover.contentSize = NSSize(width: 360, height: 500)
+        popover.contentSize = NSSize(width: 360, height: 420)
 
         model.onOllamaChange = { [weak self] state in self?.setIcon(state) }
         model.onBadgeChange = { [weak self] badge in self?.setBadge(badge) }
@@ -321,6 +324,7 @@ final class Veil: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         setIcon(.checking)
         model.startMonitoring()
         model.setVisible(false)
+        v2.refresh()
         quick.start()
     }
 
@@ -408,7 +412,7 @@ final class Veil: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     private func updateAccessibilityAndTooltip() {
-        let label = quick.pasteMode.label + " · " + ollamaAppearance(currentOllamaState).label
+        let label = ollamaAppearance(currentOllamaState).label
         let text: String
         if let badge = currentBadge {
             text = "Veil · \(label) · 实时\(badge.kind.verb) \(badge.targetCount) 个实体"
@@ -452,19 +456,25 @@ final class Veil: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             popover.performClose(nil)
             quick.refreshPermissionStatus()
             let menu = NSMenu()
-            let restore = menu.addItem(withTitle: "还原剪贴板", action: #selector(menuRestoreClipboard), keyEquivalent: "")
-            restore.target = self
-            let purge = menu.addItem(withTitle: "清空临时映射", action: #selector(menuPurgeTemp), keyEquivalent: "")
-            purge.target = self
+            let openV2 = menu.addItem(withTitle: "客户端防护设置", action: #selector(menuOpenV2), keyEquivalent: "")
+            openV2.target = self
+            if v2.snapshot.restoredFilesCount > 0 {
+                let openRestored = menu.addItem(
+                    withTitle: "打开已还原文件 (\(v2.snapshot.restoredFilesCount))",
+                    action: #selector(menuOpenV2Restored),
+                    keyEquivalent: ""
+                )
+                openRestored.target = self
+            }
             menu.addItem(.separator())
-            let hotkeys = menu.addItem(withTitle: "全局快捷键 (⌥V 智能脱敏/还原)", action: #selector(menuToggleHotkeys), keyEquivalent: "")
+            let hotkeys = menu.addItem(withTitle: "快捷键 ⌥V 智能脱敏 / 还原", action: #selector(menuToggleHotkeys), keyEquivalent: "")
             hotkeys.target = self
             hotkeys.state = quick.hotkeysEnabled ? .on : .off
             let accessTitle = quick.accessibilityTrusted ? "辅助功能权限：已授权" : "开启辅助功能权限…"
             let access = menu.addItem(withTitle: accessTitle, action: #selector(menuOpenAccessibility), keyEquivalent: "")
             access.target = self
             menu.addItem(.separator())
-            let quit = menu.addItem(withTitle: "退出", action: #selector(NSApplication.terminate(_:)),
+            let quit = menu.addItem(withTitle: "退出 Veil", action: #selector(NSApplication.terminate(_:)),
                                     keyEquivalent: "q")
             quit.target = NSApp
             menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.minY), in: sender)
@@ -478,12 +488,18 @@ final class Veil: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
     }
 
-    @objc private func menuRestoreClipboard() {
-        quick.restoreClipboardOnly()
+    @objc private func menuOpenV2() {
+        ui.tab = .attach
+        if let button = statusItem?.button {
+            quick.refreshPermissionStatus()
+            popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+            NSApp.activate(ignoringOtherApps: true)
+            popover.contentViewController?.view.window?.makeKey()
+        }
     }
 
-    @objc private func menuPurgeTemp() {
-        quick.purgeAllTempMappings()
+    @objc private func menuOpenV2Restored() {
+        v2.openRestoredDirectory()
     }
 
     @objc private func menuToggleHotkeys() {
@@ -554,11 +570,13 @@ final class Veil: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     func popoverDidShow(_ notification: Notification) {
         model.setVisible(true)
+        v2.refresh()
         installDismissMonitors()
     }
 
     func popoverDidClose(_ notification: Notification) {
         quick.showingQuery = false
+        lookup.reset()
         removeDismissMonitors()
         model.setVisible(false)
     }

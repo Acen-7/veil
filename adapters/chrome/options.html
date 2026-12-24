@@ -1,0 +1,11 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Veil Protected Uploads</title>
+<style>body{font:14px -apple-system,BlinkMacSystemFont,sans-serif;max-width:560px;margin:32px}label{display:block;margin:16px 0 6px}input{width:100%;box-sizing:border-box;padding:8px}button{margin-top:18px;padding:8px 14px}</style>
+<h1>Veil 受保护上传</h1>
+<p>只配置本机 loopback 服务和已经创建的受保护任务。服务不可用时，扩展会清空文件选择。</p>
+<label>Adapter 服务地址<input id="adapterUrl" placeholder="http://127.0.0.1:8788"></label>
+<label>任务 ID<input id="taskId" pattern="[a-f0-9]{32}"></label>
+<label>Adapter Token<input id="token" type="password"></label>
+<button id="save">保存</button><span id="saved"></span>
+<script src="options.js"></script>

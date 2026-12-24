@@ -1,0 +1,283 @@
+#!/bin/sh
+set -eu
+
+# Sidecar (opt-in) Codex integration for Veil V2.
+# Writes only a standalone Codex profile file ($CODEX_HOME/veil.config.toml)
+# and never modifies $CODEX_HOME/config.toml, so native Codex desktop and
+# default CLI sessions remain completely untouched. Opt in with `codex -p veil`.
+
+usage() {
+    printf '%s\n' \
+        "Usage: $0 install [--config-only]|status|uninstall" \
+        "  install               write veil.config.toml sidecar profile and start background API-key gateway" \
+        "  install --config-only write veil.config.toml sidecar profile only (run veil-v2 serve yourself)" \
+        "  status                report sidecar profile, LaunchAgent, and gateway health" \
+        "  uninstall             stop LaunchAgent and remove veil.config.toml (plus any legacy block safely)"
+}
+
+mode="${1:-}"
+config_only=0
+case "$mode" in
+    install)
+        if [ "${2:-}" = "--config-only" ]; then
+            config_only=1
+            shift 2
+        else
+            shift 1
+        fi
+        [ $# -eq 0 ] || { usage >&2; exit 2; }
+        ;;
+    status|uninstall)
+        [ $# -eq 1 ] || { usage >&2; exit 2; }
+        ;;
+    *) usage >&2; exit 2 ;;
+esac
+
+if [ "$config_only" -eq 0 ] && [ "$mode" = "install" ] && [ "$(uname -s)" != Darwin ]; then
+    printf '%s\n' 'Background LaunchAgent install requires macOS launchd (use --config-only elsewhere).' >&2
+    exit 1
+fi
+
+target="$0"
+while [ -L "$target" ]; do
+    link="$(readlink "$target")"
+    case "$link" in
+        /*) target="$link" ;;
+        *) target="$(dirname "$target")/$link" ;;
+    esac
+done
+repo="$(cd -- "$(dirname -- "$target")/.." && pwd -P)"
+
+codex_home="${CODEX_HOME:-$HOME/.codex}"
+vault_dir="${VEIL_CODEX_V2_VAULT_DIR:-$HOME/.local/state/veil/v2}"
+port="${VEIL_CODEX_V2_PORT:-8787}"
+upstream_proxy="${VEIL_CODEX_V2_UPSTREAM_PROXY:-}"
+plist="$HOME/Library/LaunchAgents/dev.veil.v2-codex.plist"
+config="$codex_home/config.toml"
+profile_config="$codex_home/veil.config.toml"
+profile_marker="# veil-v2:sidecar-codex"
+legacy_begin="# veil-v2:begin native-codex"
+legacy_end="# veil-v2:end native-codex"
+uid="$(id -u)"
+label="dev.veil.v2-codex"
+
+gateway_url="http://127.0.0.1:${port}"
+gateway_log_dir="$vault_dir"
+
+if [ -z "$upstream_proxy" ] && command -v scutil >/dev/null 2>&1; then
+    proxy_enabled="$(scutil --proxy 2>/dev/null | awk '/HTTPSEnable/{print $3; exit}')"
+    proxy_host="$(scutil --proxy 2>/dev/null | awk '/HTTPSProxy/{print $3; exit}')"
+    proxy_port="$(scutil --proxy 2>/dev/null | awk '/HTTPSPort/{print $3; exit}')"
+    if [ "$proxy_enabled" = 1 ] && [ "$proxy_host" = 127.0.0.1 ] \
+            && printf '%s' "$proxy_port" | grep -Eq '^[0-9]+$' && [ "$proxy_port" -gt 0 ] && [ "$proxy_port" -le 65535 ]; then
+        upstream_proxy="http://$proxy_host:$proxy_port"
+    fi
+fi
+
+launchctl_user() {
+    if [ "$(uname -s)" = Darwin ]; then
+        launchctl "${1}" "gui/${uid}" "${2}" 2>/dev/null || true
+    fi
+}
+
+gateway_program() {
+    printf '%s\n' "$repo/scripts/veil-v2"
+}
+
+remove_marked_block() {
+    begin="$1"
+    end="$2"
+    [ -f "$config" ] || return 0
+    has_begin=0
+    has_end=0
+    grep -qF "$begin" "$config" && has_begin=1
+    grep -qF "$end" "$config" && has_end=1
+    if [ "$has_begin" -eq 0 ] && [ "$has_end" -eq 0 ]; then
+        return 0
+    fi
+    if [ "$has_begin" -ne 1 ] || [ "$has_end" -ne 1 ]; then
+        printf '%s\n' "Refusing to edit $config: unmatched Veil marker pair ($begin)." >&2
+        exit 1
+    fi
+    begin_line="$(grep -n -m1 -F "$begin" "$config" | cut -d: -f1)"
+    end_line="$(grep -n -m1 -F "$end" "$config" | cut -d: -f1)"
+    if [ "$begin_line" -ge "$end_line" ]; then
+        printf '%s\n' "Refusing to edit $config: malformed Veil marker order." >&2
+        exit 1
+    fi
+    tmp="$config.veil-remove.$$"
+    awk -v begin="$begin" -v end="$end" '
+        $0 == begin && !removed { skip=1; next }
+        $0 == end && skip { skip=0; removed=1; next }
+        !skip { print }
+    ' "$config" > "$tmp"
+    chmod 600 "$tmp"
+    mv "$tmp" "$config"
+}
+
+remove_sidecar_profile() {
+    if [ -f "$profile_config" ]; then
+        if grep -qF "$profile_marker" "$profile_config"; then
+            rm -f "$profile_config"
+        else
+            printf '%s\n' "Refusing to delete unmanaged profile file: $profile_config" >&2
+            exit 1
+        fi
+    fi
+    remove_marked_block "$legacy_begin" "$legacy_end"
+}
+
+rollback_install() {
+    launchctl_user bootout "$plist"
+    rm -f "$plist"
+    if [ -f "$profile_config" ] && grep -qF "$profile_marker" "$profile_config"; then
+        rm -f "$profile_config"
+    fi
+}
+
+wait_for_gateway() {
+    if ! command -v curl >/dev/null 2>&1; then
+        return 1
+    fi
+    for _ in $(seq 1 30); do
+        if curl --silent --show-error --fail --max-time 1 "$gateway_url/healthz" >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep .2
+    done
+    return 1
+}
+
+write_sidecar_profile() {
+    mkdir -p -- "$codex_home"
+    if [ -f "$profile_config" ]; then
+        printf '%s\n' "Veil sidecar profile already exists. Run status or uninstall first: $profile_config" >&2
+        exit 1
+    fi
+    if [ -f "$config" ] && grep -Eq '^[[:space:]]*\[profiles\.veil\][[:space:]]*$' "$config"; then
+        printf '%s\n' "Legacy [profiles.veil] exists in $config. Remove it before installing sidecar profile." >&2
+        exit 1
+    fi
+    tmp="$profile_config.tmp.$$"
+    cat > "$tmp" <<EOF
+$profile_marker
+model_provider = "veil_customs"
+
+[model_providers.veil_customs]
+name = "Veil local customs gateway (sidecar)"
+base_url = "$gateway_url/v1"
+wire_api = "responses"
+requires_openai_auth = false
+supports_websockets = false
+
+[model_providers.veil_customs.auth]
+command = "$repo/scripts/veil-v2"
+args = ["client-token", "--vault-dir", "$vault_dir"]
+cwd = "$repo"
+timeout_ms = 5000
+refresh_interval_ms = 300000
+EOF
+    chmod 600 "$tmp"
+    mv "$tmp" "$profile_config"
+}
+
+write_launch_agent() {
+    if [ -z "${OPENAI_API_KEY:-}" ]; then
+        printf '%s\n' \
+            'OPENAI_API_KEY is required for the background OpenAI Responses gateway.' \
+            'Note: ~/.codex/auth.json ChatGPT OAuth tokens are rejected by api.openai.com/v1/responses (401 Missing scopes: api.responses.write).' \
+            'Use --config-only if you prefer to start veil-v2 serve manually.' >&2
+        exit 1
+    fi
+    mkdir -p -- "$HOME/Library/LaunchAgents" "$gateway_log_dir"
+    proxy_xml=""
+    if [ -n "$upstream_proxy" ]; then
+        proxy_xml="    <string>--upstream-proxy</string><string>$upstream_proxy</string>"
+    fi
+    cat > "$plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$label</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>$(gateway_program)</string>
+    <string>serve</string>
+    <string>--listen</string><string>127.0.0.1:$port</string>
+    <string>--upstream</string><string>https://api.openai.com</string>
+    <string>--upstream-auth-mode</string><string>api_key</string>
+    <string>--upstream-key-env</string><string>OPENAI_API_KEY</string>
+${proxy_xml}
+    <string>--protocol</string><string>openai</string>
+    <string>--no-ner</string>
+    <string>--vault-dir</string><string>$vault_dir</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>OPENAI_API_KEY</key><string>${OPENAI_API_KEY}</string>
+  </dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ProcessType</key><string>Background</string>
+  <key>ThrottleInterval</key><integer>5</integer>
+  <key>StandardOutPath</key><string>$gateway_log_dir/launchd.out.log</string>
+  <key>StandardErrorPath</key><string>$gateway_log_dir/launchd.err.log</string>
+</dict>
+</plist>
+EOF
+    chmod 600 "$plist"
+}
+
+case "$mode" in
+    install)
+        "$repo/scripts/veil-v2" --check-python
+        if [ "$config_only" -eq 0 ] && [ -z "${OPENAI_API_KEY:-}" ]; then
+            printf '%s\n' \
+                'OPENAI_API_KEY is required for the background OpenAI Responses gateway.' \
+                'Note: ~/.codex/auth.json ChatGPT OAuth tokens are rejected by api.openai.com/v1/responses (401 Missing scopes: api.responses.write).' \
+                'Use --config-only if you prefer to start veil-v2 serve manually.' >&2
+            exit 1
+        fi
+        write_sidecar_profile
+        if [ "$config_only" -eq 0 ]; then
+            write_launch_agent
+            launchctl_user bootout "$plist"
+            launchctl bootstrap "gui/${uid}" "$plist"
+            launchctl kickstart -k "gui/${uid}/${label}" 2>/dev/null || true
+            if ! wait_for_gateway; then
+                printf '%s\n' 'Veil gateway did not become healthy. Removing sidecar profile.' >&2
+                rollback_install
+                exit 1
+            fi
+            printf '%s\n' "Veil Codex sidecar installed (config.toml untouched). Opt in with: codex -p veil" \
+                "Gateway: $gateway_url" "Profile: $profile_config" "LaunchAgent: $plist"
+        else
+            printf '%s\n' "Veil Codex sidecar profile installed (config.toml untouched, no LaunchAgent). Opt in with: codex -p veil" \
+                "Gateway: $gateway_url" "Profile: $profile_config"
+        fi
+        ;;
+    status)
+        if [ -f "$profile_config" ] && grep -qF "$profile_marker" "$profile_config"; then
+            printf '%s\n' "SidecarProfile: installed ($profile_config)"
+        else
+            printf '%s\n' 'SidecarProfile: absent'
+        fi
+        if [ "$(uname -s)" = Darwin ] && [ -f "$plist" ]; then
+            launchctl print "gui/${uid}/${label}" >/dev/null && printf '%s\n' 'LaunchAgent: loaded' || printf '%s\n' 'LaunchAgent: not loaded'
+        else
+            printf '%s\n' 'LaunchAgent: absent'
+        fi
+        if command -v curl >/dev/null 2>&1 && curl --silent --show-error --fail --max-time 2 "$gateway_url/healthz" >/dev/null 2>&1; then
+            printf '%s\n' 'Gateway: healthy'
+        else
+            printf '%s\n' 'Gateway: unavailable'
+        fi
+        ;;
+    uninstall)
+        launchctl_user bootout "$plist"
+        rm -f "$plist"
+        remove_sidecar_profile
+        printf '%s\n' 'Veil Codex sidecar removed. config.toml backups were preserved.'
+        ;;
+esac

@@ -1,0 +1,21 @@
+{
+  "manifest_version": 3,
+  "name": "Veil Protected Uploads",
+  "version": "0.1.0",
+  "description": "Replace selected files with Veil-redacted mirrors before an AI web client uploads them.",
+  "permissions": ["storage"],
+  "host_permissions": ["http://127.0.0.1/*", "http://localhost/*"],
+  "options_page": "options.html",
+  "content_scripts": [
+    {
+      "matches": [
+        "https://chatgpt.com/*",
+        "https://chat.openai.com/*",
+        "https://claude.ai/*",
+        "https://gemini.google.com/*"
+      ],
+      "js": ["content.js"],
+      "run_at": "document_start"
+    }
+  ]
+}

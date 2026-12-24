@@ -28,7 +28,8 @@ candidate="$stage/Veil.app"
 /usr/bin/swiftc -swift-version 6 -target arm64-apple-macos13.0 -O -whole-module-optimization \
     -module-cache-path "$stage/cache" \
     "$source_dir/Audit.swift" "$source_dir/Runtime.swift" "$source_dir/QuickActions.swift" \
-    "$source_dir/Dashboard.swift" "$source_dir/VeilApp.swift" -o "$candidate/Contents/MacOS/Veil"
+    "$source_dir/V2Bridge.swift" "$source_dir/Dashboard.swift" "$source_dir/VeilApp.swift" \
+    -o "$candidate/Contents/MacOS/Veil"
 sign_identity="${VEIL_CODESIGN_IDENTITY:-}"
 if [[ -z "$sign_identity" ]]; then
     if /usr/bin/security find-identity -v -p codesigning 2>/dev/null | /usr/bin/grep -Fq '"Veil Local Signing"'; then

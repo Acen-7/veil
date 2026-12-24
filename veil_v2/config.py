@@ -41,8 +41,12 @@ class GatewayConfig:
     max_concurrency: int = 8
     protocol: str = "auto"
     upstream_key_env: str | None = None
+    upstream_auth_mode: str = "api_key"
+    upstream_token_file: Path | None = None
+    upstream_proxy: str | None = None
     model_dir: Path = MODEL_DIR
     ledger: Path | None = None
+    workspace_dir: Path | None = None
     no_ner: bool = False
     no_has: bool = False
     client_tokens: frozenset[str] | None = field(default=None, repr=False)
@@ -63,13 +67,25 @@ class GatewayConfig:
             raise ValueError("invalid protocol")
         if self.upstream_key_env not in (None, "OPENAI_API_KEY", "ANTHROPIC_API_KEY"):
             raise ValueError("invalid key environment name")
+        if self.upstream_auth_mode not in ("api_key", "oauth_bearer"):
+            raise ValueError("invalid upstream auth mode")
+        if self.upstream_auth_mode == "oauth_bearer":
+            if self.upstream_key_env is not None:
+                raise ValueError("oauth bearer cannot use API key environment")
+            if self.protocol not in ("auto", "openai"):
+                raise ValueError("oauth bearer requires OpenAI protocol")
+            if self.upstream_token_file is None:
+                raise ValueError("oauth token file required")
+        if self.upstream_proxy is not None:
+            from .gateway import Upstream
+            Upstream.validate_proxy(self.upstream_proxy)
         if type(self.no_ner) is not bool or type(self.no_has) is not bool:
             raise ValueError("invalid detector flags")
         if self.client_tokens is not None:
             object.__setattr__(self, "client_tokens", validate_client_tokens(self.client_tokens))
-        for name in ("vault_dir", "model_dir", "ledger"):
+        for name in ("vault_dir", "model_dir", "ledger", "workspace_dir", "upstream_token_file"):
             value = getattr(self, name)
-            if value is not None or name != "ledger":
+            if value is not None or name not in {"ledger", "workspace_dir", "upstream_token_file"}:
                 if not isinstance(value, (str, Path)) or not str(value):
                     raise ValueError("invalid configuration path")
                 object.__setattr__(self, name, Path(value))
@@ -115,3 +131,8 @@ class GatewayConfig:
             "api.anthropic.com": "ANTHROPIC_API_KEY",
         }.get(urlsplit(self.upstream_url).hostname)
         return env.get(name) if name else None
+
+    def oauth_token_file(self):
+        if self.upstream_token_file is not None:
+            return self.upstream_token_file.expanduser().absolute()
+        return (Path.home() / ".codex" / "auth.json").absolute()

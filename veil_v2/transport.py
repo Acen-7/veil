@@ -75,11 +75,19 @@ def remember_display(replays, local, remote):
 
 
 def shape(value, keys, needed=()):
-    require(isinstance(value, dict) and value.keys() <= keys and set(needed) <= value.keys(), "invalid_protocol_shape")
+    if not (isinstance(value, dict) and value.keys() <= keys and set(needed) <= value.keys()):
+        actual = sorted(value) if isinstance(value, dict) else type(value).__name__
+        raise Rejected(f"invalid_protocol_shape:{actual}")
 
 
 IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
 SLUG = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
+CODEX_HARNESS_IDENTIFIERS = frozenset({
+    "functions", "exec", "wait", "request_user_input_async", "list_agent_models",
+    "clock", "sleep", "collaboration", "followup_task", "interrupt_agent",
+    "list_agents", "send_message", "spawn_agent", "wait_agent", "mcp__cua_repl",
+    "js", "js_reset",
+})
 SCHEMA_REF = re.compile(r"#/(?:\$defs|definitions)/([A-Za-z0-9][A-Za-z0-9_.:-]{0,127})")
 SCHEMA_TYPES = ("object", "array", "string", "integer", "number", "boolean", "null")
 INCLUDE_FIELDS = (
@@ -176,6 +184,7 @@ CONTROL_VALIDATORS = {
         "effort": enum("none", "minimal", "low", "medium", "high", "xhigh"),
         "summary": enum("auto", "concise", "detailed"),
         "generate_summary": enum("auto", "concise", "detailed"),
+        "context": enum("all_turns", "last_turn", "none"),
     }),
     "thinking": thinking,
     "context_management": lambda value: object_fields(value, {
@@ -299,11 +308,16 @@ class RequestPlan:
         return value
 
     def responses_function_name(self, value):
-        if type(value) is str and value == "spawn_agent":
-            # Codex publishes this exact name. AstrLink mislabels the full name as IDENT.
-            spans = self.transport.engine.detect(value, policy_version=self.session.epoch)
-            false_positive = (Span(0, len(value), "IDENT"),)
-            require(not spans or (spans == false_positive and not rules(value)), "sensitive_identifier_rejected")
+        if type(value) is str and value in CODEX_HARNESS_IDENTIFIERS:
+            # Codex publishes these stable harness identifiers. Keep the
+            # compatibility exception narrow and retain the rule-layer check.
+            if not rules(value):
+                return value
+        return self.identifier(value)
+
+    def responses_namespace_name(self, value):
+        if type(value) is str and value in (CODEX_HARNESS_IDENTIFIERS - {"spawn_agent"}) \
+                and not rules(value):
             return value
         return self.identifier(value)
 
@@ -381,6 +395,9 @@ class RequestPlan:
             "type": lambda v: items(v, schema_type) if type(v) is list else schema_type(v),
             "description": lambda v: self.text(v, f"{location}.description"),
             "title": lambda v: self.text(v, f"{location}.title"),
+            # Codex marks a small set of harness arguments as encrypted
+            # transport metadata. Validate its boolean type without relaxing text screening.
+            "encrypted": boolean,
             "properties": lambda v: properties(v, "properties"),
             "$defs": lambda v: properties(v, "defs"),
             "definitions": lambda v: properties(v, "definitions"),
@@ -407,10 +424,31 @@ class RequestPlan:
             fields.update(type=enum("custom"), input_schema=lambda v: self.schema(v, f"{location}.schema"),
                           cache_control=cache_control, strict=boolean)
             return object_fields(tool, fields, {"name", "input_schema"})
+        if tool.get("type") == "custom":
+            def custom_format(value):
+                require(isinstance(value, dict), "invalid_custom_tool_format")
+                if value.get("type") == "text":
+                    return object_fields(value, {"type": enum("text")}, {"type"})
+                if value.get("type") == "grammar":
+                    return object_fields(value, {
+                        "type": enum("grammar"),
+                        "syntax": enum("lark", "regex"),
+                        "definition": lambda item: self.text(item, f"{location}.format.definition"),
+                    }, {"type", "syntax", "definition"})
+                require(False, "invalid_custom_tool_format")
+
+            return object_fields(tool, {
+                "type": enum("custom"), "name": self.responses_function_name,
+                "description": lambda value: self.text(value, f"{location}.description"),
+                "format": custom_format,
+                "allowed_callers": lambda value: items(value, enum("direct", "programmatic")),
+                "async": boolean, "defer_loading": boolean,
+            }, {"type", "name"})
         if tool.get("type") == "web_search" and allow_namespace:
             return object_fields(tool, {"type": enum("web_search"), "external_web_access": boolean,
                                        "search_context_size": enum("low", "medium", "high")}, {"type"})
         if tool.get("type") == "namespace" and allow_namespace:
+            fields["name"] = self.responses_namespace_name
             def members(values):
                 require(type(values) is list, "invalid_tools")
                 return [self.tool(member, f"{location}.tools.{i}") for i, member in enumerate(values)]
@@ -542,6 +580,11 @@ class RequestPlan:
 
     def item(self, value, location):
         require(isinstance(value, dict), "invalid_history_item")
+        if self.protocol == RESPONSES and value.get("type") == "additional_tools":
+            shape(value, {"type", "role", "id", "tools"}, {"type", "role", "tools"})
+            require(value["role"] == "developer", "unknown_role")
+            self.response_fields(value, "id")
+            return dict(value, tools=self.tools(value["tools"]))
         if self.protocol == RESPONSES and value.get("type") not in (None, "message"):
             return self.block(value, location)
         keys = {"role", "content"} if self.protocol == MESSAGES else {"type", "role", "content", "id", "status", "phase"}

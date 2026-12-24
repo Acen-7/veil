@@ -22,12 +22,24 @@ if [ "${VEIL_V2_PYTHON+x}" = x ]; then
 elif [ -x "$repo/.venv/bin/python" ]; then
     py="$repo/.venv/bin/python"
 else
-    for candidate in python3 python3.14 python3.13 python3.12 /opt/homebrew/bin/python3 /usr/local/bin/python3; do
-        if supports_v2 "$candidate"; then
-            py="$candidate"
-            break
+    common_git="$(git -C "$repo" rev-parse --git-common-dir 2>/dev/null || true)"
+    if [ -n "$common_git" ]; then
+        case "$common_git" in
+            /*) main_repo="$(cd -- "$common_git/.." 2>/dev/null && pwd -P || true)" ;;
+            *) main_repo="$(cd -- "$repo/$common_git/.." 2>/dev/null && pwd -P || true)" ;;
+        esac
+        if [ -n "${main_repo:-}" ] && [ -x "$main_repo/.venv/bin/python" ]; then
+            py="$main_repo/.venv/bin/python"
         fi
-    done
+    fi
+    if [ -z "$py" ]; then
+        for candidate in python3 python3.14 python3.13 python3.12 /opt/homebrew/bin/python3 /usr/local/bin/python3; do
+            if supports_v2 "$candidate"; then
+                py="$candidate"
+                break
+            fi
+        done
+    fi
 fi
 if ! supports_v2 "$py"; then
     printf 'Veil V2 requires Python 3.12 or later. Set VEIL_V2_PYTHON or create a compatible .venv.\n' >&2

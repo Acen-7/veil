@@ -1,0 +1,77 @@
+#!/bin/sh
+set -eu
+
+# Explicit T3-compatible command adapter. This wraps a command or app-server
+# host that the caller starts through Veil. It does not reconfigure a running
+# T3 GUI process and does not proxy a private OAuth/subscription transport.
+target="$0"
+while [ -L "$target" ]; do
+    link="$(readlink "$target")"
+    case "$link" in
+        /*) target="$link" ;;
+        *) target="$(dirname "$target")/$link" ;;
+    esac
+done
+repo="$(cd -- "$(dirname -- "$target")/.." && pwd -P)"
+
+mode="${VEIL_T3_MODE:-api}"
+if [ "$mode" != api ]; then
+    printf '%s\n' 'T3 private subscription transport is not intercepted by this adapter. Session blocked.' >&2
+    exit 1
+fi
+if [ "${1:-}" != exec ]; then
+    printf '%s\n' 'Usage: veil-t3-v2 exec [command arguments...]' >&2
+    exit 2
+fi
+shift
+if [ "$#" -eq 0 ]; then
+    printf '%s\n' 'A T3-compatible command is required.' >&2
+    exit 2
+fi
+
+gateway="${VEIL_T3_GATEWAY_URL:-http://127.0.0.1:8787}"
+workspace="${VEIL_V2_WORKSPACE_DIR:-$HOME/.local/state/veil/v2}"
+case "$gateway" in
+    http://127.0.0.1:*|http://localhost:*|http://[::1]:*) : ;;
+    (*) printf '%s\n' 'Veil T3 gateway must be loopback HTTP.' >&2; exit 1 ;;
+esac
+
+token="${VEIL_T3_CLIENT_TOKEN:-${VEIL_CODEX_CLIENT_TOKEN:-}}"
+if [ -z "$token" ]; then
+    token_file="${VEIL_T3_GATEWAY_STATE_DIR:-${VEIL_CODEX_GATEWAY_STATE_DIR:-$HOME/.local/state/veil-v2}}/client.token"
+    if [ -f "$token_file" ]; then
+        token="$(tr -d '\n' < "$token_file")"
+    fi
+fi
+if [ -z "$token" ]; then
+    printf '%s\n' 'T3 API mode requires a Veil client token or a readable gateway client.token.' >&2
+    exit 1
+fi
+if [ -z "${VEIL_PROTECTED_TASK_ID:-}" ]; then
+    task_json="$($repo/scripts/veil-v2 workspace create --recipient t3-codex --state-dir "$workspace")"
+    VEIL_PROTECTED_TASK_ID="$(printf '%s' "$task_json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["task_id"])')"
+fi
+case "$VEIL_PROTECTED_TASK_ID" in
+    (''|*[!0-9a-f]*) printf '%s\n' 'Invalid Veil task id.' >&2; exit 1 ;;
+esac
+if [ "${#VEIL_PROTECTED_TASK_ID}" -ne 32 ]; then
+    printf '%s\n' 'Invalid Veil task id.' >&2
+    exit 1
+fi
+
+export VEIL_PROTECTED_TASK_ID
+export VEIL_ADAPTER_ID=t3-codex
+export VEIL_FAILURE_POLICY=block
+export VEIL_PROTECTION_STATUS=protected-workspace
+export VEIL_GATEWAY_URL="$gateway"
+export VEIL_CLIENT_TOKEN="$token"
+gateway_port="${gateway##*:}"
+gateway_port="${gateway_port%%/*}"
+profile_json="$($repo/scripts/veil-v2 workspace profile "$VEIL_PROTECTED_TASK_ID" --state-dir "$workspace" --gateway-port "$gateway_port")"
+profile="$(printf '%s' "$profile_json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["profile"], end="")')"
+if [ "$(uname -s)" != Darwin ] || [ ! -x /usr/bin/sandbox-exec ]; then
+    printf '%s\n' 'Veil protected T3 sessions require macOS Seatbelt.' >&2
+    exit 1
+fi
+
+exec /usr/bin/sandbox-exec -p "$profile" "$@"

@@ -149,9 +149,104 @@ veil-v2 purge --vault-dir ~/.local/state/veil-v2
 veil-v2 audit --vault-dir ~/.local/state/veil-v2
 ```
 
+### V2 受保护工作区与首个适配器 POC
+
+受保护工作区是 V2 的本机安全边界。每个任务有独立映射和 `PROTECTED`
+状态，工作区只保存已经通过 Worker 核验的脱敏镜像。原件不会复制进工作区，
+还原必须写入一个不存在的新文件。未注册目录、未知格式、原件变化和还原失败都会阻断。
+
+```sh
+# 注册默认需要保护的本地目录并创建 Codex 任务
+veil-v2 workspace register-root "$HOME/Documents/private" --state-dir ~/.local/state/veil/v2
+veil-v2 workspace create --recipient codex-cli --state-dir ~/.local/state/veil/v2
+
+# 浏览器上传适配器只监听 loopback，token 必须由本机显式提供
+VEIL_ADAPTER_TOKEN=change-me veil-v2 adapters serve \
+  --listen 127.0.0.1:8788 --state-dir ~/.local/state/veil/v2
+```
+
+`adapters/chrome/` 是 Chrome MV3 首个适配器 POC。加载为“未打包扩展”后，在扩展设置中
+填写 loopback 地址、任务 ID 和 token。ChatGPT、Claude、Gemini 的文件选择会先送入
+Veil，成功后浏览器只拿到脱敏镜像，服务不可用会清空选择并提示阻断。表单提交、发送按钮
+和 Enter 发送路径会先调用 Veil 文本接口，失败则阻断。富文本编辑器的专有发送路径仍可能
+需要站点适配器。`scripts/veil-codex-v2` 只为标准 OpenAI API 配置本地网关，
+发现 Codex 私有订阅协议时会明确阻断，绝不把“工作区存在”误报成订阅流量已经受保护。
+
+对于可由命令行或 app-server 启动的 T3 兼容进程，可以使用显式启动器。它会自动创建
+任务、导出受保护任务环境，并把子进程网络限制在 loopback 网关。它不会接管已经运行的
+T3 图形界面，也不会拦截 T3 的私有订阅套接字。
+
+```sh
+VEIL_V2_WORKSPACE_DIR=~/.local/state/veil/v2 \
+VEIL_T3_GATEWAY_URL=http://127.0.0.1:8787 \
+VEIL_T3_CLIENT_TOKEN="$(cat ~/.local/state/veil-v2/client.token)" \
+scripts/veil-t3-v2 exec t3-compatible-command
+```
+
+标准 API 适配器示例。先用 `serve --workspace-dir` 启动网关，再运行启动器。
+启动器默认使用 `~/.local/state/veil/v2`、`http://127.0.0.1:8787`，自动创建任务，
+并尝试读取网关的 `client.token`。需要审计时再显式传任务 ID。这个入口不会修改
+`~/.codex/config.toml`。
+
+```sh
+VEIL_V2_WORKSPACE_DIR=~/.local/state/veil/v2 \
+VEIL_CODEX_GATEWAY_URL=http://127.0.0.1:8787 \
+VEIL_CODEX_CLIENT_TOKEN="$(cat ~/.local/state/veil-v2/client.token)" \
+scripts/veil-codex-v2 exec "读取受保护工作区中的脱敏文件"
+```
+
+Codex 的实验性 app-server 还提供一条兼容订阅账号的协议探针。
+`scripts/veil-codex-app-server-v2` 代理本地 WebSocket 和 JSON-RPC 协议，在 `turn/start` 和
+`turn/steer` 进入 app-server 前保护文本，阻断本地路径输入，子进程继续使用自己的
+OAuth 连接。它不做厂商 TLS 中间人，也没有把 app-server 的所有工具、附件和不透明
+sink 都纳入保护承诺。它是研究适配器，不是 Veil 用户界面，也不是日常启动入口。
+
+```sh
+scripts/veil-codex-app-server-v2 exec codex app-server --listen stdio://
+```
+
+隔离做协议实验时，可以暴露受保护的 Unix endpoint，再使用 remote 选项启动 Codex 客户端。
+
+```sh
+scripts/veil-codex-app-server-v2 serve --socket "$HOME/.local/state/veil/v2/codex.sock"
+codex --remote "unix://$HOME/.local/state/veil/v2/codex.sock"
+```
+
+订阅启动器也只是显式实验辅助工具。它会自动拉起并清理受保护 endpoint，但不代表
+普通原生 Codex 启动已经实现透明覆盖。
+
+```sh
+scripts/veil-codex-subscription-v2 exec --json "只回复 READY，不要添加其他内容"
+```
+
+### 零侵入原生客户端 Hooks 与 Codex 旁路 Profile
+
+日常使用 Claude Code 与 Codex CLI 时，可在不代理个人 OAuth 通道、不修改
+`~/.codex/config.toml` 的前提下启用官方生命周期 Hooks：
+
+```sh
+scripts/veil-hooks-install install --target all
+scripts/veil-hooks-install status --target all
+```
+
+- `UserPromptSubmit`：优先调用常驻网关 `POST /v2/detect` 热态 INT8 NER（未启动时自动回退本机 INT8 与规则），发现敏感信息即在云端外发前阻断，并将脱敏稿复制到剪贴板。
+- `PreToolUse`：对已注册敏感目录及全局常见文档（`.md`/`.txt`/`.csv`/`.docx`/`.xlsx`/`.ofd`）自动预扫，将 `Read` 与简单只读命令（`cat`/`head`/`tail`/`nl`/`less`/`more`）无感重定向到核验后的脱敏镜像，并拦截 `grep`/`rg`/管道/内联脚本直读含敏文档及私有映射库访问。
+- `PostToolUse` 与 `Stop`：对第三方 MCP 工具输出原地脱敏，为 Agent 写入的含占位符文本生成本机 `.veil-restored` 还原副本，并在回答结束时于 `~/.local/state/veil/v2/hook-restored` 本机还原占位符。
+
+如需显式让标准 API Key 的 Codex Responses 请求经由本地网关出境，可安装零侵入旁路
+Profile（仅写入 `~/.codex/veil.config.toml`，绝不改动 `~/.codex/config.toml`）：
+
+```sh
+scripts/veil-codex-native-attach-v2 install
+scripts/veil-codex-native-attach-v2 status
+```
+
+网关可以绑定任务头 `X-Veil-Task-Id` 与 `X-Veil-Adapter`，启动时增加
+`--workspace-dir ~/.local/state/veil/v2`。绑定失败会在访问上游前拒绝请求。
+
 **能力与信任边界**：
-- **L1 数据气闸**（`veil-redact`、`veil-mcp`、`Veil.app`）：覆盖显式经 Veil 处理的文件、表格与剪贴板内容。
-- **L2 通信海关**（`veil-v2`）：覆盖经本地网关路由的受支持标准 API 请求；严格不代理/MITM 个人 OAuth 订阅通道。
+- **L1 数据气闸**（`veil-redact`、`veil-mcp`、`Veil.app`、`veil-v2 hook`）：覆盖显式经 Veil 处理的文件、表格、剪贴板，以及已挂载 Hooks 的 Claude Code / Codex CLI 提示词与工具边界。
+- **L2 通信海关**（`veil-v2 serve`）：覆盖经本地网关路由的受支持标准 API Key 请求（`/v1/messages`、`/v1/responses`）与纯本机热态检测 `POST /v2/detect`，严禁代理/MITM 个人 OAuth 订阅通道。
 - **可选 L2+ 直连套接字围栏**使用 macOS Seatbelt 启动调用端，仅允许访问本地回环网关端口，适用于无嵌套 Seatbelt 的环境。剪贴板 IPC 和本地或同步目录的写入仍然可用。
 
 ```sh

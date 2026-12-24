@@ -1,0 +1,58 @@
+#!/bin/sh
+set -eu
+
+# Protects the local Codex app-server JSON-RPC boundary without touching OAuth
+# credentials or MITM'ing vendor TLS. The child app-server keeps its own
+# subscription/API connection. This adapter is explicit and stdio-based.
+target="$0"
+while [ -L "$target" ]; do
+    link="$(readlink "$target")"
+    case "$link" in
+        /*) target="$link" ;;
+        *) target="$(dirname "$target")/$link" ;;
+    esac
+done
+repo="$(cd -- "$(dirname -- "$target")/.." && pwd -P)"
+workspace="${VEIL_V2_WORKSPACE_DIR:-$HOME/.local/state/veil/v2}"
+mode="${1:-}"
+if [ "$mode" != exec ] && [ "$mode" != serve ]; then
+    printf '%s\n' 'Usage: veil-codex-app-server-v2 exec|serve [options] [app-server command...]' >&2
+    exit 2
+fi
+shift
+socket="${VEIL_CODEX_APP_SERVER_SOCKET:-$workspace/codex-app-server.sock}"
+if [ "$mode" = serve ] && [ "${1:-}" = --socket ]; then
+    socket="$2"
+    shift 2
+fi
+if [ "$#" -eq 0 ]; then
+    set -- codex app-server --listen stdio://
+fi
+if [ -z "${VEIL_PROTECTED_TASK_ID:-}" ]; then
+    task_json="$($repo/scripts/veil-v2 workspace create --recipient codex-app-server --state-dir "$workspace")"
+    VEIL_PROTECTED_TASK_ID="$(printf '%s' "$task_json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["task_id"])')"
+fi
+case "$VEIL_PROTECTED_TASK_ID" in
+    (''|*[!0-9a-f]*) printf '%s\n' 'Invalid Veil task id.' >&2; exit 1 ;;
+esac
+if [ "${#VEIL_PROTECTED_TASK_ID}" -ne 32 ]; then
+    printf '%s\n' 'Invalid Veil task id.' >&2
+    exit 1
+fi
+if [ "$(uname -s)" != Darwin ] || [ ! -x /usr/bin/sandbox-exec ]; then
+    printf '%s\n' 'Veil protected app-server sessions require macOS Seatbelt.' >&2
+    exit 1
+fi
+profile_json="$($repo/scripts/veil-v2 workspace app-server-profile "$VEIL_PROTECTED_TASK_ID" --state-dir "$workspace")"
+profile="$(printf '%s' "$profile_json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["profile"], end="")')"
+export VEIL_PROTECTED_TASK_ID
+export VEIL_ADAPTER_ID=codex-app-server
+export VEIL_FAILURE_POLICY=block
+export VEIL_PROTECTION_STATUS=protected-app-server-input
+if [ "$mode" = serve ]; then
+    exec "$repo/scripts/veil-v2" app-server-proxy \
+        --task-id "$VEIL_PROTECTED_TASK_ID" --state-dir "$workspace" --listen "unix://$socket" \
+        --child-profile "$profile" -- "$@"
+fi
+exec "$repo/scripts/veil-v2" app-server-proxy \
+    --task-id "$VEIL_PROTECTED_TASK_ID" --state-dir "$workspace" --child-profile "$profile" -- "$@"

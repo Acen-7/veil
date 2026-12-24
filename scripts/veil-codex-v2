@@ -1,0 +1,74 @@
+#!/bin/sh
+set -eu
+
+target="$0"
+while [ -L "$target" ]; do
+    link="$(readlink "$target")"
+    case "$link" in
+        /*) target="$link" ;;
+        *) target="$(dirname "$target")/$link" ;;
+    esac
+done
+repo="$(cd -- "$(dirname -- "$target")/.." && pwd -P)"
+
+# Explicit Codex CLI adapter. It never edits ~/.codex/config.toml and never
+# pretends to intercept the private subscription transport. For API sessions,
+# point it at a running loopback Veil gateway. A task is created automatically
+# in the private workspace state when the caller does not provide one.
+
+mode="${VEIL_CODEX_MODE:-api}"
+if [ "$mode" != api ]; then
+    printf '%s\n' 'Codex private subscription transport is not intercepted by this adapter. Session blocked.' >&2
+    exit 1
+fi
+gateway="${VEIL_CODEX_GATEWAY_URL:-http://127.0.0.1:8787}"
+workspace="${VEIL_V2_WORKSPACE_DIR:-$HOME/.local/state/veil/v2}"
+token="${VEIL_CODEX_CLIENT_TOKEN:-}"
+if [ -z "$token" ]; then
+    token_file="${VEIL_CODEX_GATEWAY_STATE_DIR:-$HOME/.local/state/veil-v2}/client.token"
+    if [ -f "$token_file" ]; then
+        token="$(tr -d '\n' < "$token_file")"
+    fi
+fi
+if [ -z "$token" ]; then
+    printf '%s\n' 'API mode requires a Veil client token or a readable gateway client.token.' >&2
+    exit 1
+fi
+if [ -z "${VEIL_PROTECTED_TASK_ID:-}" ]; then
+    task_json="$($repo/scripts/veil-v2 workspace create --recipient codex-cli --state-dir "$workspace")"
+    VEIL_PROTECTED_TASK_ID="$(printf '%s' "$task_json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["task_id"])')"
+fi
+case "$VEIL_PROTECTED_TASK_ID" in
+    (''|*[!0-9a-f]*) printf '%s\n' 'Invalid Veil task id.' >&2; exit 1 ;;
+esac
+if [ "${#VEIL_PROTECTED_TASK_ID}" -ne 32 ]; then
+    printf '%s\n' 'Invalid Veil task id.' >&2
+    exit 1
+fi
+case "$gateway" in
+    http://127.0.0.1:*|http://localhost:*|http://[::1]:*) : ;;
+    (*) printf '%s\n' 'Veil Codex gateway must be loopback HTTP.' >&2; exit 1 ;;
+esac
+
+real="${VEIL_CODEX_REAL:-codex}"
+base="${gateway%/}/v1"
+export VEIL_ADAPTER_ID=codex-cli
+export VEIL_FAILURE_POLICY=block
+export VEIL_PROTECTION_STATUS=protected-workspace
+export OPENAI_API_KEY="$token"
+gateway_port="${gateway##*:}"
+gateway_port="${gateway_port%%/*}"
+profile_json="$("$repo/scripts/veil-v2" workspace profile "$VEIL_PROTECTED_TASK_ID" --state-dir "$workspace" --gateway-port "$gateway_port")"
+profile="$(printf '%s' "$profile_json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["profile"], end="")')"
+if [ "$(uname -s)" != Darwin ] || [ ! -x /usr/bin/sandbox-exec ]; then
+    printf '%s\n' 'Veil protected Codex sessions require macOS Seatbelt.' >&2
+    exit 1
+fi
+exec /usr/bin/sandbox-exec -p "$profile" "$real" \
+    -c "model_provider=veil" \
+    -c "model_providers.veil.name=Veil" \
+    -c "model_providers.veil.base_url=$base" \
+    -c "model_providers.veil.wire_api=responses" \
+    -c "model_providers.veil.http_headers={\"X-Veil-Task-Id\"=\"$VEIL_PROTECTED_TASK_ID\",\"X-Veil-Adapter\"=\"codex-cli\"}" \
+    -c "model_providers.veil.requires_openai_auth=true" \
+    "$@"
